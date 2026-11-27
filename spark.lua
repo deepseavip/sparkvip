@@ -60,7 +60,13 @@ local function bind_down(bind)
   if not bind then return false end
   local ok, down = pcall(function()
     if bind_is_mouse(bind) then
-      return UserInputService:IsMouseButtonPressed(bind)
+      if UserInputService.IsMouseButtonPressed then
+        return UserInputService:IsMouseButtonPressed(bind)
+      end
+      for _, btn in ipairs(UserInputService:GetMouseButtonsPressed()) do
+        if btn == bind then return true end
+      end
+      return false
     end
     return UserInputService:IsKeyDown(bind)
   end)
@@ -204,6 +210,9 @@ local function default_config()
       enabled = false,
       strength = 100,
       window = 250,
+    },
+    misc = {
+      full_bright = false,
     },
     ui = {
       key = Enum.KeyCode.RightShift,
@@ -378,35 +387,51 @@ local tab_list = {}
 local tab_buttons = {}
 local active_tab = "Aimbot"
 local refreshers = {}
-local popup_frame = nil
-local popup_overlay = nil
-local popup_cleanup = nil
+
+
+
 local keybind_capture = nil
 local input_suppress_until = 0
 local aim_held = false
 local aim_toggle = false
 local gui_open = true
-local freecam_active = false
-local freecam_pos = Vector3.new(0, 0, 0)
-local freecam_yaw = 0
-local freecam_pitch = 0
-local freecam_saved_type = nil
-local freecam_saved_mouse = nil
-local freecam_saved_icon = nil
-local freecam_saved_speed = nil
-local freecam_saved_jump_power = nil
-local freecam_saved_jump_height = nil
-local zoom_active = false
-local zoom_restoring = false
-local zoom_base_fov = nil
-local zoom_restore_start = 0
-local zoom_prev_key = false
-local recoil_until = 0
-local recoil_prev_pitch = nil
-local recoil_prev_yaw = nil
-local mouse_dx_accum = 0
-local mouse_dy_accum = 0
-local recoil_debt = 0
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+-- module state grouped: the top-level local budget is capped, and this keeps
+-- freecam and zoom state in one place each.
+-- more grouped module state: recoil, popup, full-bright and mouse deltas
+local RECOIL = { ["until"] = 0, prev_pitch = nil, prev_yaw = nil, debt = 0 }
+local MOUSE_ACC = { dx = 0, dy = 0 }
+local POPUP = { frame = nil, overlay = nil, cleanup = nil }
+local BRIGHT = { applied = false, backup = nil }
+local FC = {
+  active = false, pos = Vector3.new(0, 0, 0), yaw = 0, pitch = 0,
+  saved_type = nil, saved_mouse = nil, saved_icon = nil, saved_speed = nil,
+  saved_jump_power = nil, saved_jump_height = nil,
+}
+local ZM = {
+  active = false, restoring = false, base_fov = nil,
+  restore_start = 0, prev_key = false,
+}
+
+
+
+
+
+
 
 local save_config
 local load_config
@@ -463,6 +488,21 @@ local function hover_fx(btn, base_bg, hover_bg, base_fg, hover_fg)
     if base_fg then
       safe_tween(btn, TWEEN_HOVER, { TextColor3 = base_fg })
     end
+  end)
+end
+
+-- row highlight: the row stays invisible until hovered, then tints in
+local function row_hover(row)
+  if not row then return end
+  pcall(function()
+    row.BackgroundTransparency = 1
+    row.BackgroundColor3 = Theme.panel2
+  end)
+  row.MouseEnter:Connect(function()
+    safe_tween(row, TWEEN_HOVER, { BackgroundTransparency = 0.9 })
+  end)
+  row.MouseLeave:Connect(function()
+    safe_tween(row, TWEEN_HOVER, { BackgroundTransparency = 1 })
   end)
 end
 
@@ -793,6 +833,7 @@ local function row_toggle(tab, label_text, get, set, bind_get)
     Text = "",
     Size = UDim2.new(1, -24, 0, 26),
   }, 26, label_text)
+  row_hover(row)
   ui_text(row, label_text, 12, Theme.text, Enum.Font.Gotham,
     UDim2.fromOffset(4, 0), UDim2.new(1, -48 - bind_w, 1, 0))
   if bind_get then
@@ -845,6 +886,7 @@ local function row_check(tab, label_text, get, set)
     Text = "",
     Size = UDim2.new(1, -24, 0, 24),
   }, 24, label_text)
+  row_hover(row)
   local box = make("Frame", {
     BackgroundColor3 = Theme.off,
     BorderSizePixel = 0,
@@ -873,6 +915,7 @@ end
 
 local function row_slider(tab, label_text, min, max, step, get, set, fmt)
   local row = row_base(tab, "Frame", { Size = UDim2.new(1, -24, 0, 42) }, 42, label_text)
+  row_hover(row)
   ui_text(row, label_text, 12, Theme.text, Enum.Font.Gotham,
     UDim2.fromOffset(4, 0), UDim2.new(1, -84, 0, 18))
   local value_label = ui_text(row, "", 11, Theme.dim, Enum.Font.Gotham,
@@ -952,22 +995,22 @@ local function row_slider(tab, label_text, min, max, step, get, set, fmt)
   add_refresher(refresh)
 end
 close_popup = function()
-  if popup_cleanup then
-    pcall(popup_cleanup)
+  if POPUP.cleanup then
+    pcall(POPUP.cleanup)
   end
-  if popup_frame then
-    popup_frame:Destroy()
+  if POPUP.frame then
+    POPUP.frame:Destroy()
   end
-  if popup_overlay then
-    popup_overlay:Destroy()
+  if POPUP.overlay then
+    POPUP.overlay:Destroy()
   end
-  popup_frame, popup_overlay, popup_cleanup = nil, nil, nil
+  POPUP.frame, POPUP.overlay, POPUP.cleanup = nil, nil, nil
 end
 
 local function open_popup(anchor, width, height, builder)
   close_popup()
   if not main then return end
-  popup_overlay = make("TextButton", {
+  POPUP.overlay = make("TextButton", {
     BackgroundTransparency = 1,
     BorderSizePixel = 0,
     AutoButtonColor = false,
@@ -975,24 +1018,24 @@ local function open_popup(anchor, width, height, builder)
     Size = UDim2.fromScale(1, 1),
     ZIndex = 60,
   }, main)
-  popup_overlay.MouseButton1Click:Connect(function()
+  POPUP.overlay.MouseButton1Click:Connect(function()
     close_popup()
   end)
-  popup_frame = make("Frame", {
+  POPUP.frame = make("Frame", {
     BackgroundColor3 = Theme.panel2,
     BorderSizePixel = 0,
     Size = UDim2.fromOffset(width, height),
     ZIndex = 61,
   }, main)
-  corner(popup_frame, 6)
-  stroke(popup_frame, Theme.stroke, 1, 0.25)
+  corner(POPUP.frame, 6)
+  stroke(POPUP.frame, Theme.stroke, 1, 0.25)
   local ap = anchor.AbsolutePosition - main.AbsolutePosition
   local ay = ap.Y + anchor.AbsoluteSize.Y + 3
   if ay + height > main.AbsoluteSize.Y - 8 then
     ay = ap.Y - height - 3
   end
-  popup_frame.Position = UDim2.fromOffset(ap.X, ay)
-  builder(popup_frame)
+  POPUP.frame.Position = UDim2.fromOffset(ap.X, ay)
+  builder(POPUP.frame)
 end
 
 local function color_hex(c)
@@ -1331,6 +1374,40 @@ end
 
 local nav_repaint = function() end
 
+-- card entrance motion: colour/edge fade staggered down the column. uses colour
+-- and stroke transparency rather than object transparency so a card can never
+-- blink out of existence mid-tween.
+local function reveal_cards(tab_obj)
+  if not tab_obj then return end
+  local i = 0
+  for _, e in ipairs(tab_obj.rows) do
+    if e.kind == "group" then
+      i = i + 1
+      local card = e.frame
+      pcall(function()
+        card.BackgroundColor3 = Theme.panel2
+      end)
+      local st = nil
+      if card.FindFirstChildOfClass then
+        st = card:FindFirstChildOfClass("UIStroke")
+      end
+      if st then pcall(function() st.Transparency = 1 end) end
+      task.delay(i * 0.04, function()
+        if not card.Parent then return end
+        safe_tween(card, TWEEN_SLOW, { BackgroundColor3 = Theme.card })
+        if st then safe_tween(st, TWEEN_SLOW, { Transparency = 0.5 }) end
+      end)
+    end
+  end
+end
+
+local function find_tab_obj(name)
+  for _, t in ipairs(tab_list) do
+    if t.name == name then return t end
+  end
+  return nil
+end
+
 local function switch_tab(name)
   active_tab = name
   for _, tab in ipairs(tab_list) do
@@ -1354,6 +1431,7 @@ local function switch_tab(name)
   end
   if nav_repaint then pcall(nav_repaint) end
   close_popup()
+  reveal_cards(find_tab_obj(name))
 end
 
 local function build_gui()
@@ -1416,8 +1494,19 @@ local function build_gui()
   local online_label = ui_text(topbar, (#Players:GetPlayers()) .. " Online Now", 11, Theme.dim, Enum.Font.Gotham,
     UDim2.fromOffset(online_x, 17), UDim2.fromOffset(140, 18))
 
-  local search = make("TextBox", {
+  -- the magnifier lives in its own box so it can never sit on the text
+  local search_host = make("Frame", {
     BackgroundColor3 = Theme.chip,
+    BorderSizePixel = 0,
+    Position = UDim2.new(1, -206, 0.5, -14),
+    Size = UDim2.fromOffset(190, 28),
+  }, topbar)
+  corner(search_host, 6)
+  stroke(search_host, Theme.stroke, 1, 0.7)
+  vring(search_host, 15, 15, 10, Theme.dim, 4)
+  vbar(search_host, 19, 19, 6, 1.4, 45, Theme.dim, 4)
+  local search = make("TextBox", {
+    BackgroundTransparency = 1,
     BorderSizePixel = 0,
     Font = Enum.Font.Gotham,
     PlaceholderText = "Search...",
@@ -1426,14 +1515,9 @@ local function build_gui()
     TextColor3 = Theme.text,
     TextSize = 11,
     TextXAlignment = Enum.TextXAlignment.Left,
-    Position = UDim2.new(1, -206, 0.5, -14),
-    Size = UDim2.fromOffset(190, 28),
-  }, topbar)
-  corner(search, 6)
-  stroke(search, Theme.stroke, 1, 0.7)
-  UI.padding(search, 26, 26, 0, 0)
-  vring(search, 15, 15, 10, Theme.dim, 4)
-  vbar(search, 19, 19, 6, 1.4, 45, Theme.dim, 4)
+    Position = UDim2.fromOffset(26, 0),
+    Size = UDim2.new(1, -32, 1, 0),
+  }, search_host)
   local search_ok = pcall(function()
     search:GetPropertyChangedSignal("Text"):Connect(function()
       local t = search.Text or ""
@@ -1635,10 +1719,17 @@ local function build_gui()
   row_slider(misc_tab, "Smoothness", 0, 100, 1, function() return Config.zoom.smoothness end, function(v) Config.zoom.smoothness = v end, "int")
 
   card_open(misc_tab, "Recoil", icon_misc)
-  row_toggle(misc_tab, "No recoil", function() return Config.recoil.enabled end, function(v) Config.recoil.enabled = v; recoil_until = 0 end)
+  row_toggle(misc_tab, "No recoil", function() return Config.recoil.enabled end, function(v) Config.recoil.enabled = v; RECOIL["until"] = 0 end)
   row_slider(misc_tab, "Strength", 0, 100, 5, function() return Config.recoil.strength end, function(v) Config.recoil.strength = v end, "int")
   row_slider(misc_tab, "Window ms", 50, 500, 10, function() return Config.recoil.window end, function(v) Config.recoil.window = v end, "int")
   row_note(misc_tab, "No recoil cancels camera pitch/yaw kick after a shot. Server-side spread is untouched.")
+
+  card_open(misc_tab, "World", icon_misc)
+  row_toggle(misc_tab, "Full bright", function() return Config.misc.full_bright end, function(v)
+    Config.misc.full_bright = v
+    set_full_bright(v)
+  end)
+  row_note(misc_tab, "Locks Lighting.Brightness/Ambient/OutdoorAmbient and disables GlobalShadow. Original values are restored when you turn it off.")
 
   card_close(misc_tab)
   card_open(settings_tab, "Interface", icon_settings)
@@ -1677,7 +1768,7 @@ local function build_gui()
     aim_toggle = false
     aim_state.target = nil
     aim_state.part = nil
-    recoil_until = 0
+    RECOIL["until"] = 0
     stop_freecam()
     refresh_all()
     mark_dirty()
@@ -1702,6 +1793,7 @@ local function build_gui()
       Size = UDim2.new(1, 0, 0, 28),
     }, tab_bar)
     corner(btn, 6)
+    hover_fx(btn, Theme.chip, Theme.nav_active, Theme.dim, Theme.subtext)
     local icon_host = make("Frame", {
       BackgroundTransparency = 1,
       BorderSizePixel = 0,
@@ -1726,14 +1818,23 @@ local function build_gui()
   end
 
   local minimized = false
+  local minimized_size = UDim2.fromOffset(740, 52)
+  local full_size = UDim2.fromOffset(740, 480)
   local function set_minimized(state)
+    if minimized == state then return end
     minimized = state
+    local target = state and minimized_size or full_size
     sidebar.Visible = not state
     content_host.Visible = not state
     user_card.Visible = not state
     status_panel.Visible = not state
-    main.Size = state and UDim2.fromOffset(740, 52) or UDim2.fromOffset(740, 480)
     min_btn.Text = state and "+" or "-"
+    safe_tween(main, TWEEN_SLOW, { Size = target })
+    task.delay(state and 0 or 0.16, function()
+      if main.Parent and not unloaded then
+        main.Size = target
+      end
+    end)
   end
   min_btn.MouseButton1Click:Connect(function()
     set_minimized(not minimized)
@@ -1771,13 +1872,59 @@ local function build_gui()
   end
   toggle_gui = function()
     gui_open = not gui_open
-    main.Visible = gui_open
-    if not gui_open then
+    if gui_open then
+      -- ease in instead of a hard cut, then bring the cards up
+      main.Visible = true
+      main.Size = UDim2.fromOffset(706, 446)
+      main.BackgroundTransparency = 0.4
+      safe_tween(main, TWEEN_SLOW, { Size = full_size, BackgroundTransparency = 0 })
+      reveal_cards(find_tab_obj(active_tab))
+    else
+      main.Visible = false
       close_popup()
     end
   end
   return gui
 end
+
+-- ---- full bright (Lighting restore-on-disable, never leaked) ----
+
+local function apply_full_bright()
+  if BRIGHT.applied then return end
+  BRIGHT.backup = {
+    Brightness = Lighting.Brightness,
+    Ambient = Lighting.Ambient,
+    OutdoorAmbient = Lighting.OutdoorAmbient,
+    GlobalShadow = Lighting.GlobalShadow,
+    ClockTime = Lighting.ClockTime,
+  }
+  pcall(function() Lighting.Brightness = 2 end)
+  pcall(function() Lighting.Ambient = Color3.fromRGB(255, 255, 255) end)
+  pcall(function() Lighting.OutdoorAmbient = Color3.fromRGB(255, 255, 255) end)
+  pcall(function() Lighting.GlobalShadow = false end)
+  pcall(function() Lighting.ClockTime = 14 end)
+  BRIGHT.applied = true
+end
+
+local function restore_full_bright()
+  if not BRIGHT.applied or not BRIGHT.backup then return end
+  pcall(function() Lighting.Brightness = BRIGHT.backup.Brightness end)
+  pcall(function() Lighting.Ambient = BRIGHT.backup.Ambient end)
+  pcall(function() Lighting.OutdoorAmbient = BRIGHT.backup.OutdoorAmbient end)
+  pcall(function() Lighting.GlobalShadow = BRIGHT.backup.GlobalShadow end)
+  pcall(function() Lighting.ClockTime = BRIGHT.backup.ClockTime end)
+  BRIGHT.applied = false
+  BRIGHT.backup = nil
+end
+
+local function set_full_bright(on)
+  if on then
+    apply_full_bright()
+  else
+    restore_full_bright()
+  end
+end
+
 local function ensure_fov()
   if fov_circle then return fov_circle end
   if not Drawing then return nil end
@@ -1794,12 +1941,16 @@ local function ensure_fov()
 end
 
 local function aimbot_active()
-  if unloaded or not Config.aimbot.enabled or freecam_active then return false end
+  if unloaded or not Config.aimbot.enabled or FC.active then return false end
   if text_focused() then return false end
-  if Config.aimbot.key_mode == "Toggle" then
-    return aim_toggle
+  -- mouse binds are polled: IsMouseButtonPressed works no matter what the game
+  -- does with the click, and it never double-toggles
+  if not bind_is_mouse(Config.aimbot.key) then
+    if Config.aimbot.key_mode == "Toggle" then
+      return aim_toggle
+    end
+    if aim_held then return true end
   end
-  if aim_held then return true end
   return bind_down(Config.aimbot.key)
 end
 
@@ -1857,7 +2008,7 @@ local function update_aimbot(dt)
     aim_state.part = nil
     return
   end
-  if freecam_active then
+  if FC.active then
     if fov_circle then fov_circle.Visible = false end
     aim_state.target = nil
     aim_state.part = nil
@@ -2342,63 +2493,63 @@ end
 
 local function arm_recoil()
   if Config.recoil.enabled then
-    recoil_until = math.max(recoil_until, os.clock() + Config.recoil.window / 1000)
+    RECOIL["until"] = math.max(RECOIL["until"], os.clock() + Config.recoil.window / 1000)
   end
 end
 
 stop_freecam = function()
-  if not freecam_active then return end
-  freecam_active = false
+  if not FC.active then return end
+  FC.active = false
   local cam = get_camera()
-  if cam and freecam_saved_type ~= nil then
+  if cam and FC.saved_type ~= nil then
     pcall(function()
-      cam.CameraType = freecam_saved_type
+      cam.CameraType = FC.saved_type
     end)
   end
   pcall(function()
-    if freecam_saved_mouse ~= nil then
-      UserInputService.MouseBehavior = freecam_saved_mouse
+    if FC.saved_mouse ~= nil then
+      UserInputService.MouseBehavior = FC.saved_mouse
     end
-    if freecam_saved_icon ~= nil then
-      UserInputService.MouseIconEnabled = freecam_saved_icon
+    if FC.saved_icon ~= nil then
+      UserInputService.MouseIconEnabled = FC.saved_icon
     end
   end)
   local char = LocalPlayer.Character
   local hum = char and char:FindFirstChildOfClass("Humanoid")
   if hum then
     pcall(function()
-      if freecam_saved_speed ~= nil then hum.WalkSpeed = freecam_saved_speed end
-      if freecam_saved_jump_power ~= nil then hum.JumpPower = freecam_saved_jump_power end
-      if freecam_saved_jump_height ~= nil then hum.JumpHeight = freecam_saved_jump_height end
+      if FC.saved_speed ~= nil then hum.WalkSpeed = FC.saved_speed end
+      if FC.saved_jump_power ~= nil then hum.JumpPower = FC.saved_jump_power end
+      if FC.saved_jump_height ~= nil then hum.JumpHeight = FC.saved_jump_height end
     end)
   end
-  freecam_saved_type = nil
-  freecam_saved_mouse = nil
-  freecam_saved_icon = nil
-  freecam_saved_speed = nil
-  freecam_saved_jump_power = nil
-  freecam_saved_jump_height = nil
-  recoil_prev_pitch = nil
-  recoil_prev_yaw = nil
+  FC.saved_type = nil
+  FC.saved_mouse = nil
+  FC.saved_icon = nil
+  FC.saved_speed = nil
+  FC.saved_jump_power = nil
+  FC.saved_jump_height = nil
+  RECOIL.prev_pitch = nil
+  RECOIL.prev_yaw = nil
 end
 
 start_freecam = function()
-  if freecam_active or unloaded or not Config.freecam.enabled then return end
+  if FC.active or unloaded or not Config.freecam.enabled then return end
   local cam = get_camera()
   if not cam then return end
   if gui_open and toggle_gui then
     toggle_gui()
   end
-  freecam_active = true
-  freecam_pos = cam.CFrame.Position
+  FC.active = true
+  FC.pos = cam.CFrame.Position
   local ok, rx, ry = pcall(function()
     return cam.CFrame:ToOrientation()
   end)
-  freecam_pitch = ok and rx or 0
-  freecam_yaw = ok and ry or 0
-  freecam_saved_type = cam.CameraType
-  freecam_saved_mouse = UserInputService.MouseBehavior
-  freecam_saved_icon = UserInputService.MouseIconEnabled
+  FC.pitch = ok and rx or 0
+  FC.yaw = ok and ry or 0
+  FC.saved_type = cam.CameraType
+  FC.saved_mouse = UserInputService.MouseBehavior
+  FC.saved_icon = UserInputService.MouseIconEnabled
   pcall(function()
     cam.CameraType = Enum.CameraType.Scriptable
   end)
@@ -2411,9 +2562,9 @@ start_freecam = function()
   local char = LocalPlayer.Character
   local hum = char and char:FindFirstChildOfClass("Humanoid")
   if hum then
-    freecam_saved_speed = hum.WalkSpeed
-    freecam_saved_jump_power = hum.JumpPower
-    freecam_saved_jump_height = hum.JumpHeight
+    FC.saved_speed = hum.WalkSpeed
+    FC.saved_jump_power = hum.JumpPower
+    FC.saved_jump_height = hum.JumpHeight
     pcall(function()
       hum.WalkSpeed = 0
       hum.JumpPower = 0
@@ -2423,7 +2574,7 @@ start_freecam = function()
 end
 
 toggle_freecam = function()
-  if freecam_active then
+  if FC.active then
     stop_freecam()
   else
     start_freecam()
@@ -2431,7 +2582,7 @@ toggle_freecam = function()
 end
 
 local function update_freecam(dt)
-  if not freecam_active then return end
+  if not FC.active then return end
   if not Config.freecam.enabled or unloaded then
     stop_freecam()
     return
@@ -2447,7 +2598,7 @@ local function update_freecam(dt)
     end)
     return ok and value and true or false
   end
-  local look = CFrame.fromEulerAnglesYXZ(freecam_pitch, freecam_yaw, 0)
+  local look = CFrame.fromEulerAnglesYXZ(FC.pitch, FC.yaw, 0)
   local move = Vector3.new(0, 0, 0)
   if not text_focused() then
     if down(Enum.KeyCode.W) then move = move + look.LookVector end
@@ -2464,22 +2615,22 @@ local function update_freecam(dt)
   if down(Enum.KeyCode.LeftShift) then
     speed = speed * 3
   end
-  freecam_pos = freecam_pos + move * speed * dt
-  cam.CFrame = CFrame.new(freecam_pos) * look
+  FC.pos = FC.pos + move * speed * dt
+  cam.CFrame = CFrame.new(FC.pos) * look
 end
 
 update_zoom = function(dt)
   local cam = get_camera()
   if not Config.zoom.enabled or unloaded then
-    if zoom_restoring and cam and zoom_base_fov then
+    if ZM.restoring and cam and ZM.base_fov then
       pcall(function()
-        cam.FieldOfView = zoom_base_fov
+        cam.FieldOfView = ZM.base_fov
       end)
     end
-    zoom_active = false
-    zoom_restoring = false
-    zoom_base_fov = nil
-    zoom_prev_key = false
+    ZM.active = false
+    ZM.restoring = false
+    ZM.base_fov = nil
+    ZM.prev_key = false
     return
   end
 
@@ -2492,43 +2643,43 @@ update_zoom = function(dt)
     end)
     key_down = ok and down and true or false
   end
-  local pressed = key_down and not zoom_prev_key
-  local released = zoom_prev_key and not key_down
-  zoom_prev_key = key_down
+  local pressed = key_down and not ZM.prev_key
+  local released = ZM.prev_key and not key_down
+  ZM.prev_key = key_down
 
   if pressed then
-    zoom_active = true
-    zoom_restoring = false
-    zoom_restore_start = 0
-    zoom_base_fov = cam and cam.FieldOfView or 70
+    ZM.active = true
+    ZM.restoring = false
+    ZM.restore_start = 0
+    ZM.base_fov = cam and cam.FieldOfView or 70
   elseif released then
-    zoom_active = false
-    if cam and zoom_base_fov then
-      zoom_restoring = true
-      zoom_restore_start = os.clock()
+    ZM.active = false
+    if cam and ZM.base_fov then
+      ZM.restoring = true
+      ZM.restore_start = os.clock()
     else
-      zoom_base_fov = nil
+      ZM.base_fov = nil
     end
   end
 
   if not cam then
-    zoom_base_fov = nil
+    ZM.base_fov = nil
     return
   end
 
   local smooth = clamp(Config.zoom.smoothness / 100, 0.01, 0.99)
   local alpha = 1 - smooth ^ (dt * 30)
-  if zoom_active then
+  if ZM.active then
     cam.FieldOfView = cam.FieldOfView + (Config.zoom.fov - cam.FieldOfView) * alpha
-  elseif zoom_restoring then
-    local base = zoom_base_fov or cam.FieldOfView
+  elseif ZM.restoring then
+    local base = ZM.base_fov or cam.FieldOfView
     cam.FieldOfView = cam.FieldOfView + (base - cam.FieldOfView) * alpha
     local settled = math.abs(cam.FieldOfView - base) < 0.05
-    local timed_out = zoom_restore_start > 0 and (os.clock() - zoom_restore_start) > 0.75
+    local timed_out = ZM.restore_start > 0 and (os.clock() - ZM.restore_start) > 0.75
     if settled or timed_out then
       cam.FieldOfView = base
-      zoom_restoring = false
-      zoom_base_fov = nil
+      ZM.restoring = false
+      ZM.base_fov = nil
     end
   end
 end
@@ -2540,13 +2691,13 @@ update_recoil = function(dt)
     return cam.CFrame:ToOrientation()
   end)
   if not ok then return end
-  if not Config.recoil.enabled or freecam_active or unloaded or aimbot_active() then
-    recoil_debt = 0
+  if not Config.recoil.enabled or FC.active or unloaded or aimbot_active() then
+    RECOIL.debt = 0
     return
   end
 
   local now = os.clock()
-  local firing = now < recoil_until
+  local firing = now < RECOIL["until"]
   if not firing then
     local ok2, down = pcall(function()
       return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
@@ -2554,21 +2705,21 @@ update_recoil = function(dt)
     firing = ok2 and down and true or false
   end
   if not firing then
-    recoil_debt = math.max(recoil_debt - dt * 6, 0)
+    RECOIL.debt = math.max(RECOIL.debt - dt * 6, 0)
     return
   end
 
   -- only vertical kick counts as recoil. yaw is never touched, so left/right
   -- looking stays fully responsive.
-  local dp = rx - recoil_prev_pitch
-  local mouse_pitch = mouse_dy_accum / 260
+  local dp = rx - RECOIL.prev_pitch
+  local mouse_pitch = MOUSE_ACC.dy / 260
   local strength = clamp(Config.recoil.strength / 100, 0, 1)
 
-  recoil_debt = recoil_debt + math.max(dp - mouse_pitch, 0)
-  recoil_debt = math.max(recoil_debt, 0)
-  if recoil_debt > 1.5 then recoil_debt = 1.5 end
+  RECOIL.debt = RECOIL.debt + math.max(dp - mouse_pitch, 0)
+  RECOIL.debt = math.max(RECOIL.debt, 0)
+  if RECOIL.debt > 1.5 then RECOIL.debt = 1.5 end
 
-  local pull = math.min(recoil_debt * strength, math.max(dp - mouse_pitch, 0))
+  local pull = math.min(RECOIL.debt * strength, math.max(dp - mouse_pitch, 0))
   pull = math.max(pull, 0)
   if pull > 0.0002 then
     local pos = cam.CFrame.Position
@@ -2579,27 +2730,27 @@ end
 local function recoil_snapshot()
   local cam = get_camera()
   if not cam then
-    recoil_prev_pitch = nil
-    recoil_prev_yaw = nil
+    RECOIL.prev_pitch = nil
+    RECOIL.prev_yaw = nil
     return
   end
   local ok, rx, ry = pcall(function()
     return cam.CFrame:ToOrientation()
   end)
   if ok then
-    recoil_prev_pitch = rx
-    recoil_prev_yaw = ry
+    RECOIL.prev_pitch = rx
+    RECOIL.prev_yaw = ry
   else
-    recoil_prev_pitch = nil
-    recoil_prev_yaw = nil
+    RECOIL.prev_pitch = nil
+    RECOIL.prev_yaw = nil
   end
 end
 
 local function reset_recoil_state()
-  recoil_debt = 0
-  recoil_until = 0
-  recoil_prev_pitch = nil
-  recoil_prev_yaw = nil
+  RECOIL.debt = 0
+  RECOIL["until"] = 0
+  RECOIL.prev_pitch = nil
+  RECOIL.prev_yaw = nil
 end
 
 local function hook_tool(tool)
@@ -2742,8 +2893,8 @@ load_config = function(manual)
   aim_state.part = nil
   aim_state.random_target = nil
   aim_state.random_part = nil
-  recoil_until = 0
-  if freecam_active and not Config.freecam.enabled then stop_freecam() end
+  RECOIL["until"] = 0
+  if FC.active and not Config.freecam.enabled then stop_freecam() end
   if manual then
     status_override = "config loaded"
     status_until = os.clock() + 2
@@ -2762,14 +2913,15 @@ reset_config = function()
   end
   if refresh_all then refresh_all() end
   clear_chams()
-  if freecam_active then stop_freecam() end
-  recoil_until = 0
-  recoil_prev_pitch = nil
-  recoil_prev_yaw = nil
+  if FC.active then stop_freecam() end
+  RECOIL["until"] = 0
+  RECOIL.prev_pitch = nil
+  RECOIL.prev_yaw = nil
   aim_state.target = nil
   aim_state.part = nil
   aim_state.random_target = nil
   aim_state.random_part = nil
+  set_full_bright(Config.misc.full_bright)
   mark_dirty()
   status_override = "defaults restored"
   status_until = os.clock() + 2
@@ -2836,7 +2988,7 @@ connect(UserInputService.InputBegan, function(input, gameProcessed)
   if gameProcessed then return end
   if os.clock() < input_suppress_until then return end
   if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == Config.ui.key then
-    if freecam_active then stop_freecam() end
+    if FC.active then stop_freecam() end
     if toggle_gui then toggle_gui() end
     return
   end
@@ -2844,7 +2996,10 @@ connect(UserInputService.InputBegan, function(input, gameProcessed)
     toggle_freecam()
     return
   end
-  if bind_matches(input, Config.aimbot.key) then
+  -- Mouse binds are never edge-detected here. A click both fires the gun and
+  -- toggles, so toggle-mode would flip the aim on every shot, and gameProcessed
+  -- eats the press anyway. aimbot_active() polls bind_down() for mouse instead.
+  if not bind_is_mouse(Config.aimbot.key) and bind_matches(input, Config.aimbot.key) then
     if Config.aimbot.key_mode == "Toggle" then
       aim_toggle = not aim_toggle
     else
@@ -2857,24 +3012,26 @@ connect(UserInputService.InputChanged, function(input)
   if input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
   local dx = input.Delta and input.Delta.X or 0
   local dy = input.Delta and input.Delta.Y or 0
-  mouse_dx_accum = mouse_dx_accum + math.abs(dx)
-  mouse_dy_accum = mouse_dy_accum + math.abs(dy)
-  if freecam_active then
+  MOUSE_ACC.dx = MOUSE_ACC.dx + math.abs(dx)
+  MOUSE_ACC.dy = MOUSE_ACC.dy + math.abs(dy)
+  if FC.active then
     local sens = Config.freecam.sensitivity * 0.3
-    freecam_yaw = freecam_yaw - dx * sens
-    freecam_pitch = clamp(freecam_pitch - dy * sens, -1.5, 1.5)
+    FC.yaw = FC.yaw - dx * sens
+    FC.pitch = clamp(FC.pitch - dy * sens, -1.5, 1.5)
   end
 end)
 
 connect(UserInputService.InputEnded, function(input)
-  if bind_matches(input, Config.aimbot.key) and Config.aimbot.key_mode == "Hold" then
+  if not bind_is_mouse(Config.aimbot.key)
+    and bind_matches(input, Config.aimbot.key)
+    and Config.aimbot.key_mode == "Hold" then
     aim_held = false
   end
 end)
 
 connect(UserInputService.WindowFocusReleased, function()
   aim_held = false
-  if freecam_active then stop_freecam() end
+  if FC.active then stop_freecam() end
 end)
 
 connect(UserInputService.TextBoxFocused, function()
@@ -2895,10 +3052,10 @@ connect(LocalPlayer.CharacterAdded, function()
   aim_state.part = nil
   aim_held = false
   aim_toggle = false
-  recoil_until = 0
-  recoil_prev_pitch = nil
-  recoil_prev_yaw = nil
-  if freecam_active then stop_freecam() end
+  RECOIL["until"] = 0
+  RECOIL.prev_pitch = nil
+  RECOIL.prev_yaw = nil
+  if FC.active then stop_freecam() end
   hook_character_tools(LocalPlayer.Character)
 end)
 
@@ -2919,8 +3076,8 @@ local function on_render(dt)
     UI.sync_canvas(tab)
   end
 
-  mouse_dx_accum = 0
-  mouse_dy_accum = 0
+  MOUSE_ACC.dx = 0
+  MOUSE_ACC.dy = 0
 end
 
 local bind_ok = pcall(function()
@@ -2952,19 +3109,20 @@ local function unload()
   if dirty and Config.ui.auto_save and save_config then
     pcall(save_config, false)
   end
-  if freecam_active then stop_freecam() end
-  if zoom_active or zoom_restoring then
+  if FC.active then stop_freecam() end
+  if ZM.active or ZM.restoring then
     local cam = get_camera()
-    if cam and zoom_base_fov then
+    if cam and ZM.base_fov then
       pcall(function()
-        cam.FieldOfView = zoom_base_fov
+        cam.FieldOfView = ZM.base_fov
       end)
     end
-    zoom_active = false
-    zoom_restoring = false
-    zoom_base_fov = nil
-    zoom_prev_key = false
+    ZM.active = false
+    ZM.restoring = false
+    ZM.base_fov = nil
+    ZM.prev_key = false
   end
+  restore_full_bright()
   pcall(function()
     RunService:UnbindFromRenderStep(render_name)
   end)
@@ -3024,11 +3182,15 @@ local api = {
   theme = Theme,
   notify = notify,
   set_accent = set_accent,
+  set_full_bright = set_full_bright,
+  aim_active = aimbot_active,
   version_info = function()
-    return { build = "1.3", ui = "vector", features = {
+    return { build = "1.4", ui = "vector", features = {
       "mouse aim keybind", "freecam", "zoom", "no recoil",
-      "aimbot", "esp", "chams", "live accent theming", "search filter",
-      "toasts", "named configs",
+      "full bright", "aimbot", "esp", "chams",
+      "live accent theming", "search filter", "toasts",
+      "row hover", "card reveal", "tweened open/minimize",
+      "auto-sizing layout", "named configs",
     } }
   end,
 }
@@ -3043,5 +3205,6 @@ local saved_accent = accent_load()
 if saved_accent then set_accent(saved_accent) end
 if refresh_all then refresh_all() end
 load_config(false)
+set_full_bright(Config.misc.full_bright)
 if refresh_all then refresh_all() end
 update_status()
