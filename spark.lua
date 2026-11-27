@@ -595,8 +595,69 @@ local function add_refresher(fn)
   refreshers[#refreshers + 1] = fn
 end
 
-local function set_canvas(tab)
-  tab.frame.CanvasSize = UDim2.fromOffset(0, tab.y + 10)
+-- ---- UI core -------------------------------------------------------------
+-- library-grade primitives: auto-sizing lists, measured text, safe writes.
+-- nothing in this file hand-places a row any more.
+local TextService = game:GetService("TextService")
+
+local UI = {}
+UI.z = 4
+
+function UI.safe(inst, prop, value)
+  if not inst then return inst end
+  pcall(function()
+    inst[prop] = value
+  end)
+  return inst
+end
+
+-- measure real text width so a label can never clip or overflow
+function UI.measure(text, font, size, cap)
+  if type(text) ~= "string" then return 0 end
+  local ok, vec = pcall(function()
+    return TextService:GetTextSize(text, size or 12, font or Enum.Font.Gotham, cap or 1000)
+  end)
+  if ok and vec then return vec.X end
+  return #text * (size or 12) * 0.6
+end
+
+function UI.list(parent, gap, horizontal)
+  local l = make("UIListLayout", {
+    SortOrder = Enum.SortOrder.LayoutOrder,
+    Padding = UDim.new(0, gap or 6),
+    FillDirection = horizontal and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical,
+  }, parent)
+  UI.safe(l, "HorizontalAlignment", Enum.HorizontalAlignment.Left)
+  return l
+end
+
+function UI.padding(parent, l, r, t, b)
+  return make("UIPadding", {
+    PaddingLeft = UDim.new(0, l or 0),
+    PaddingRight = UDim.new(0, r or 0),
+    PaddingTop = UDim.new(0, t or 0),
+    PaddingBottom = UDim.new(0, b or 0),
+  }, parent)
+end
+
+function UI.autosize(inst, axis)
+  return UI.safe(inst, "AutomaticSize", axis or Enum.AutomaticSize.Y)
+end
+
+-- glue the scroll canvas to the content where AutomaticCanvasSize is missing
+function UI.sync_canvas(tab)
+  local frame = tab.frame
+  if not frame then return end
+  if tab.auto_canvas then return end
+  local layout = nil
+  if frame.FindFirstChildOfClass then
+    layout = frame:FindFirstChildOfClass("UIListLayout")
+  end
+  local content = layout and layout.AbsoluteContentSize
+  local h = content and content.Y or 0
+  if h > 0 then
+    UI.safe(frame, "CanvasSize", UDim2.fromOffset(0, h + 30))
+  end
 end
 
 local function new_tab(name)
@@ -604,14 +665,21 @@ local function new_tab(name)
     BackgroundTransparency = 1,
     BorderSizePixel = 0,
     Size = UDim2.fromScale(1, 1),
-    CanvasSize = UDim2.fromOffset(0, 0),
     ScrollBarThickness = 2,
     ScrollBarImageColor3 = Theme.accent,
     ScrollingDirection = Enum.ScrollingDirection.Y,
     ClipsDescendants = true,
     Visible = false,
   })
-  local tab = { name = name, frame = frame, y = 6, rows = {}, card = nil, card_entry = nil, card_y = 0 }
+  local ok = pcall(function()
+    frame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+  end)
+  local tab = {
+    name = name, frame = frame, rows = {},
+    card = nil, card_entry = nil, card_order = 0, auto_canvas = ok,
+  }
+  UI.list(frame, 10)
+  UI.padding(frame, 0, 0, 2, 2)
   tab_list[#tab_list + 1] = tab
   return tab
 end
@@ -619,63 +687,74 @@ end
 local search_text = ""
 
 local function row_base(tab, class, props, h, label)
-  local in_card = tab.card ~= nil
-  local pad = in_card and 12 or 14
   props.BackgroundTransparency = 1
   props.BorderSizePixel = 0
-  props.Position = UDim2.fromOffset(pad, tab.y)
-  props.Size = UDim2.new(1, -pad * 2, 0, h)
-  props.Parent = in_card and tab.card or tab.frame
+  props.Size = UDim2.new(1, 0, 0, h)
+  props.Parent = tab.card or tab.frame
+  if tab.card then
+    tab.card_order = tab.card_order + 1
+    props.LayoutOrder = tab.card_order
+  else
+    props.LayoutOrder = #tab.rows + 1
+  end
   local f = make(class, props)
-  local entry = { frame = f, h = h, label = label or "", group = tab.card_entry, kind = "row" }
+  local entry = { frame = f, h = h, label = label or "", kind = "row", group = tab.card_entry }
   tab.rows[#tab.rows + 1] = entry
   if tab.card_entry then
     tab.card_entry.members[#tab.card_entry.members + 1] = entry
   end
-  tab.y = tab.y + h
-  set_canvas(tab)
   return f
 end
 
+local card_close
+
 local function card_open(tab, title, icon_fn)
+  -- a card must never be nested inside another: close whatever is open first
+  if tab.card then card_close(tab) end
   local card = make("Frame", {
     BackgroundColor3 = Theme.card,
     BorderSizePixel = 0,
-    Position = UDim2.fromOffset(14, tab.y),
-    Size = UDim2.fromOffset(0, 44),
+    Size = UDim2.new(1, 0, 0, 0),
+    LayoutOrder = #tab.rows + 1,
   }, tab.frame)
+  UI.autosize(card)
   corner(card, 8)
   stroke(card, Theme.card_stroke, 1, 0.5)
-  local entry = { frame = card, h = 44, label = title, kind = "group", members = {} }
-  tab.rows[#tab.rows + 1] = entry
-  tab.card_entry = entry
-  tab.card = card
-  local icon = make("Frame", {
+  UI.list(card, 0)
+  UI.padding(card, 12, 12, 10, 10)
+
+  local header = make("Frame", {
     BackgroundTransparency = 1,
     BorderSizePixel = 0,
-    Position = UDim2.fromOffset(12, 10),
-    Size = UDim2.fromOffset(22, 22),
+    Size = UDim2.new(1, 0, 0, 22),
+    LayoutOrder = 1,
   }, card)
+  tab.card_order = 1
   if icon_fn then
-    pcall(function() icon_fn(icon, 11, 11, Theme.accent) end)
+    local icon = make("Frame", {
+      BackgroundTransparency = 1,
+      BorderSizePixel = 0,
+      Size = UDim2.fromOffset(22, 22),
+      LayoutOrder = 1,
+    }, header)
+    pcall(function()
+      icon_fn(icon, 11, 11, Theme.accent)
+    end)
   end
-  ui_text(card, title, 13, Theme.text, Enum.Font.GothamBold,
-    UDim2.fromOffset(42, 11), UDim2.new(1, -52, 0, 22))
-  tab.card_y = tab.y
-  tab.y = tab.y + 40
-  set_canvas(tab)
+  local title_w = UI.measure(title, Enum.Font.GothamBold, 13) + 8
+  ui_text(header, title, 13, Theme.text, Enum.Font.GothamBold,
+    UDim2.fromOffset(30, 1), UDim2.fromOffset(title_w, 20))
+
+  tab.card = card
+  local entry = { frame = card, label = title, kind = "group", members = {} }
+  tab.rows[#tab.rows + 1] = entry
+  tab.card_entry = entry
   return card
 end
 
-local function card_close(tab)
-  if not tab.card then return end
-  local h = tab.y - tab.card_y + 12
-  tab.card.Size = UDim2.new(1, -28, 0, h)
-  tab.card_entry.h = h
-  tab.y = tab.y + 14
+card_close = function(tab)
   tab.card = nil
   tab.card_entry = nil
-  set_canvas(tab)
 end
 
 local function row_matches(entry, text)
@@ -683,52 +762,28 @@ local function row_matches(entry, text)
   return string.find(string.lower(entry.label or ""), string.lower(text), 1, true) ~= nil
 end
 
-local function relayout_tab(tab)
-  local text = search_text or ""
-  local y = 6
-  local i = 1
-  local total = #tab.rows
-  while i <= total do
-    local e = tab.rows[i]
-    if e.kind == "group" then
-      local any = false
-      for _, mem in ipairs(e.members) do
-        if row_matches(mem, text) then any = true end
-      end
-      for _, mem in ipairs(e.members) do
-        mem.frame.Visible = any and row_matches(mem, text)
-      end
-      if any or #e.members == 0 then
-        e.frame.Visible = true
-        e.frame.Position = UDim2.fromOffset(14, y)
-        local cy = 40
+-- the layout engine does all the work; filtering is just visibility
+local function apply_filter()
+  local text = string.lower(search_text or "")
+  for _, tab in ipairs(tab_list) do
+    local open_group = nil
+    for _, e in ipairs(tab.rows) do
+      if e.kind == "group" then
+        local any = false
         for _, mem in ipairs(e.members) do
-          if mem.frame.Visible then
-            mem.frame.Position = UDim2.fromOffset(12, cy)
-            cy = cy + mem.h
-          end
+          if row_matches(mem, text) then any = true break end
         end
-        e.frame.Size = UDim2.new(1, -28, 0, cy + 12)
-        e.h = cy + 12
-        y = y + e.h + 14
+        if any or row_matches(e, text) or #e.members == 0 then
+          e.frame.Visible = true
+          open_group = e
+        else
+          e.frame.Visible = false
+          open_group = nil
+        end
       else
-        e.frame.Visible = false
-      end
-    else
-      e.frame.Visible = row_matches(e, text)
-      if e.frame.Visible then
-        e.frame.Position = UDim2.fromOffset(14, y)
-        y = y + e.h
+        e.frame.Visible = open_group ~= nil and row_matches(e, text)
       end
     end
-    i = i + 1
-  end
-  tab.frame.CanvasSize = UDim2.fromOffset(0, y + 14)
-end
-
-local function apply_filter()
-  for _, tab in ipairs(tab_list) do
-    relayout_tab(tab)
   end
 end
 local function row_toggle(tab, label_text, get, set, bind_get)
@@ -1073,14 +1128,13 @@ end
 
 local function row_note(tab, text)
   local label = ui_text(tab.frame, text, 11, Theme.dim, Enum.Font.Gotham,
-    UDim2.fromOffset(4, tab.y), UDim2.new(1, -8, 0, 34))
+    UDim2.fromOffset(4, 0), UDim2.new(1, 0, 0, 34))
   label.TextWrapped = true
   label.TextYAlignment = Enum.TextYAlignment.Top
+  label.LayoutOrder = #tab.rows + 1
   tab.rows[#tab.rows + 1] = {
     frame = label, h = 34, label = text, kind = "row", group = nil
   }
-  tab.y = tab.y + 36
-  set_canvas(tab)
 end
 
 -- ---- toast notifications (Badge + Modal pattern, stacked, auto-dismiss) ----
@@ -1377,6 +1431,7 @@ local function build_gui()
   }, topbar)
   corner(search, 6)
   stroke(search, Theme.stroke, 1, 0.7)
+  UI.padding(search, 26, 26, 0, 0)
   vring(search, 15, 15, 10, Theme.dim, 4)
   vbar(search, 19, 19, 6, 1.4, 45, Theme.dim, 4)
   local search_ok = pcall(function()
@@ -1635,14 +1690,16 @@ local function build_gui()
   row_note(scripts_tab, "Solara / DEGRADE. ESP is Drawing-only; chams are client-visible and can be scanned by a determined AC. Movement is untouched.")
 
   card_close(scripts_tab)
+  UI.list(tab_bar, 4)
+  UI.padding(tab_bar, 0, 0, 0, 0)
   for _, tab in ipairs(tab_list) do
     local btn = make("TextButton", {
       BackgroundColor3 = Theme.chip,
       BorderSizePixel = 0,
       AutoButtonColor = false,
       Text = "",
-      Position = UDim2.fromOffset(2, #tab_buttons * 32),
-      Size = UDim2.new(1, -4, 0, 28),
+      LayoutOrder = #tab_buttons + 1,
+      Size = UDim2.new(1, 0, 0, 28),
     }, tab_bar)
     corner(btn, 6)
     local icon_host = make("Frame", {
@@ -2858,7 +2915,10 @@ local function on_render(dt)
   recoil_snapshot()
   update_esp(dt)
   update_chams(dt)
-  
+  for _, tab in ipairs(tab_list) do
+    UI.sync_canvas(tab)
+  end
+
   mouse_dx_accum = 0
   mouse_dy_accum = 0
 end
@@ -2965,7 +3025,7 @@ local api = {
   notify = notify,
   set_accent = set_accent,
   version_info = function()
-    return { build = "1.2", ui = "vector", features = {
+    return { build = "1.3", ui = "vector", features = {
       "mouse aim keybind", "freecam", "zoom", "no recoil",
       "aimbot", "esp", "chams", "live accent theming", "search filter",
       "toasts", "named configs",
