@@ -368,13 +368,13 @@ local aim_state = {
 local esp_cache = {}
 local cham_cache = {}
 local hooked_tools = setmetatable({}, { __mode = "k" })
-local esp_accum = 0
-local cham_accum = 0
-local last_esp_targets = 0
-local dirty_accum = 0
-local status_accum = 0
-local status_override = nil
-local status_until = 0
+
+
+
+
+
+
+
 local fps_smooth = 60
 local fov_circle = nil
 local last_shot = -10
@@ -417,6 +417,9 @@ local RECOIL = { ["until"] = 0, prev_pitch = nil, prev_yaw = nil, debt = 0 }
 local MOUSE_ACC = { dx = 0, dy = 0 }
 local POPUP = { frame = nil, overlay = nil, cleanup = nil }
 local BRIGHT = { applied = false, backup = nil }
+-- grouped timers/counters so the top-level local budget stays under Luau's cap
+local RATE = { esp = 0, chams = 0, targets = 0, dirty = 0, status = 0 }
+local STATUS = { text = nil, ["until"] = 0 }
 local FC = {
   active = false, pos = Vector3.new(0, 0, 0), yaw = 0, pitch = 0,
   saved_type = nil, saved_mouse = nil, saved_icon = nil, saved_speed = nil,
@@ -524,6 +527,218 @@ local function ui_button(parent, text, pos, sz, bg, fg, radius)
   return btn
 end
 
+-- pure-Lua base64 decoder: no dependency on an executor global
+local function b64decode(data)
+  local digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  local lookup = {}
+  for i = 1, #digits do lookup[digits:byte(i)] = i - 1 end
+  local out = {}
+  local buffer = 0
+  local nbits = 0
+  for i = 1, #data do
+    local value = lookup[data:byte(i)]
+    if value then
+      buffer = buffer * 64 + value
+      nbits = nbits + 6
+      if nbits >= 8 then
+        nbits = nbits - 8
+        out[#out + 1] = string.char(math.floor(buffer / 2 ^ nbits) % 256)
+        buffer = buffer % 2 ^ nbits
+      end
+    end
+  end
+  return table.concat(out)
+end
+
+-- pure-Lua base64 decoder: no dependency on an executor global
+local function b64decode(data)
+  local digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  local lookup = {}
+  for i = 1, #digits do lookup[digits:byte(i)] = i - 1 end
+  local out = {}
+  local buffer = 0
+  local nbits = 0
+  for i = 1, #data do
+    local value = lookup[data:byte(i)]
+    if value then
+      buffer = buffer * 64 + value
+      nbits = nbits + 6
+      if nbits >= 8 then
+        nbits = nbits - 8
+        out[#out + 1] = string.char(math.floor(buffer / 2 ^ nbits) % 256)
+        buffer = buffer % 2 ^ nbits
+      end
+    end
+  end
+  return table.concat(out)
+end
+
+-- ---- embedded image assets -------------------------------------------
+-- real PNGs, not procedural frames. written to spark/assets on first run
+-- and bound with getcustomasset; every icon falls back to the drawn
+-- primitives if the executor has no writefile/getcustomasset support.
+local ASSET_DIR = "spark/assets"
+local ASSET_B64 = {
+  Aimbot = "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqG" ..
+    "QAAAVMSURBVHhe7Zwt0B01FIYrkZWVyEpkZSUSifwkEllZhwRXiWGmCGbAIZHISiSyEok7Yd723c7e99tk/5I9yeU8M1fd7G425+T8JdknT4Lg" ..
+    "KCml5ymllymlL/S/oDFm9m2aYWbfa5ugEdT8R5jZl9o2aIBq/4zX2jZoAAZaR56EAK4gBOBMCMCZEIAzIQBnQgDOhACcCQE4EwJwJgTgTAjAmR" ..
+    "CAMyEAZ0IAzoQALiSl9Cyl9GBmv5rZOx3xJczsbzP7g+sGn+s9gxUwaGb2DQZRB/cIFBxmzXN9VjAD2m5mP+oA1oRCjUX8OSmlp1hUN7N/dcBa" ..
+    "AZMW5unj4L8ys390gK4Cgk8pfab9unvw0tTCQ8Cu09FOvz+1zVZ47TPt491CJ7spogGMaqCpL/VeS3Dbymsz+0vvlQPP+F/4BjN7sdXkmNmbs4" ..
+    "MCYVMYq8+kD/pK73E3QIO3ONoWDnKno3/Q64eHZqeohbTrL/TamjDUfavPnkMhbTJ3Q0CHW7THHJTLohEketqHOVSWqrPQjQ3RjksNhyYxOyup" ..
+    "NE/1uqFAnK8vNsfMvtZrrgROfkUIb/WaYaC9LTm9V3qNB4h8tGPCqUjMDcbui/SmWaWZikRN23cPo55F7WcSdpnD3cpKdDRWfrDieLuc0swV3m" ..
+    "tnAZRG23dL7gQL6M30KIXDH2CMWZCzpzRJXRe9mLPkZkHXyvOJXGVylIN0CI2174Dhane+6wYWv3IMsSTIWbCYG3R/EDCX4iOr1LY9k4uIsGSq" ..
+    "bbuisJBevdzQ8qB2yQxp264oOLBqVU5uU7kxEXTw1TJrmqHFPKbrQEJ7OqHtjmJmv+u95zAAqOIoc8FEixn3AU7pB+6h2f0zsx+0pwDLffqsI+" ..
+    "T8i2Jm3+m1R8gJ28x+0nff8cP4PhbgSgJyilq1lIJJWOK0mWi5R+kmJC9lrjVAWeLmzQ4ArdH7rnA6a6XGNuNTSLt1ah+lRuh2oI+no64Dz9zL" ..
+    "xz4ylGtGjRT+QB9PL6y3ngE3fcw5nBogN7h5swMgstH7rnA66+a2mCYsRmuccuq1N/8uiII2DQiUSa89QiEb/lnffc+PAU+VUPmGnJYietG2Ry" ..
+    "hVKieYoJ2OgEAuq6+ZVFZHM9QZVQaFiyaL4SHNaJXngMK79LtdJbfnE+ZN256Buxk+mExM6dpamXP6zEXqm49aIAvVToMajvhKCu9Rxb80A5qo" ..
+    "nZ4xzCYn7pZe4nR425xc52EqtG2PrChRNR/TjFy4yAimX/tJcjs6hjGjOQcGep8FqM9onydqBxJNKURDXc+CQr+739FxQ2m/Za+7I3LLkKD3mb" ..
+    "tIYUUJnC4X1wS1o1zi1fuszVKq4XNKP14ZcoDZ9WLkBobU/olcRAH40q5pPetLizUfwEMa42n/xAbtel+7jLAV9q00+DBJp8va7pTsK4A5uvqk" ..
+    "DPuUVQzQ/S64PZTi64mrPhsAYZcUAgxt93Ns2XnBU/FNZgMP5WVNzgQyeb32bshVGRUmRFXO6rJ0nQ0G5tTYQNA9NAGb9vhwRqC2tEsYDIH3fi" ..
+    "/i/sxODmplcXlRYcSEL6NgrXZaY0XGPa21vuH/Reeq0B90lRheAo+xlrLl5nCGdJEQugHt22MqagCtb7Y7YVT4ob5dZmkv9D0wWcOszl0KSwPV" ..
+    "vpg4wS+xQOPHKSl7Ay2dvhmqA7oFOuT4dmgtuNKGZOoXHWxgZr9NbcK2N4Q2fInTO6KDDYQAnAkBOBMCcCYE4EwIwJkQgDMhAGdCAM6EAJwJAT" ..
+    "gTAnAmBOBMCMCZ3FcZQwAXUTiB0/8BuntBv22x+O2FoC3zg9qjDv5/Lg1q7cF3UI4AAAAASUVORK5CYII=",
+  Visuals = "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqG" ..
+    "QAAATnSURBVHhe7ZshjNVAEIaRSBxIJBJ5EoEgqJNIJBJFTh4JyUkk8hxIJALBOSQSSUJITiCQJJDOkp/8JWXSbmfb7rR9N1/y3NttOzM7OzM7" ..
+    "e+1aEARBEARBEARBEARBEARBEARBEARBEARBS0rpRkrpXs/vlv5vMAMRORKRJyJyLiKfUwH4P8c9hXL03EEPsGAITEQ+aIEugYh8TCmdppRu62" ..
+    "dfaUTkkYi81QKriYh8wuq6sm6L1v5SRH5o4XhD5d/V73iQcAM9FZGfWhBrgz3jYN1TR/CzLZ7u40PPDz5+NgeniJTS4ymCxxgReceNE2HmdT33" ..
+    "EHApUyMowBV6oufdFfTzEKAZEbkUkVdLh454Fwi0VBlcVXf0fJun1OppqQ/0PDVgfoHnmfahXa0G+PoSq1/T33YiMasisBpWeVcTWKoi8kW/eB" ..
+    "9rCl5Togi6yCM9x+rAZ1tczpZ9KhUBw8gCRSF51ONXg/4+az178qPMzC3GdKbHuoOX0C+m2bLVD2GN4JhFm8PjRTEu1/WtZAbG1Q1F+SphTPh8" ..
+    "6cd63B5h2Hqpv7GLqxIMwof/XDSRWhtEbCiB6G/t4qIEg/ARhu7K31thjpMtm1dVgkH4sJAbelwtUO9hjci1lGyQw/JKYEFsEC/hM9nrtUJ8uF" ..
+    "eSZFDCGz1mMimlY/2ALo7CH41IAEPjZS2whzElLJL30OIGkxIv4fP40AwqqnqOGgytxpZZBUZuOoO1HS/h0whGLb+H6pEYVlouYaPxTgtKmqa5" ..
+    "0BO2cGKXYtrULgkYj56rBlTC4Glc0zTfig01pZQTPqyxunUBfJx+fiEuRsI8YTBZa5rmqx4ziIg81BN0Qe+OHlMLRDX6+YUc6zlrwYrwoKsUke" ..
+    "d6TC88EuylaZr3+v81Kd18ezjVc9ZERF7oF+hwof/fi4g80yNbWAt3ibUBogj9DoW41aNYQc0FLa/1mEFGQk88xKWjjO0sc3DJkrkRDwYLIvJL" ..
+    "RG7qcYNQm9/1RC3c9asnOyBnVTmwWvVctcCRpn5+i4j8Tind12NGYRk2t6mc6zE1mOGG5meiBsb2qVnHl/ChesIujkoYS/v/AytUz1EDg3zmH0" ..
+    "jllhfwUEJJu4tX+4hB+O/0mMnkNhjgoQSQa/jyPPgfc4vswCvLfnPQAsdOhFyUAJj04PYLGn5db8FA+CN7Y50yjVUJXtHRGrDhd0z49UJfoxLg" ..
+    "rpZbfhvBsBfWFX6LUQnwgcsvwxUwngX7CL/FqAT097uVLWpg7IbwFX6LUQlukcnS5CKuFpag/YXfwhpIdnmCPbUnFrQlwvhcamKjjG1QYA+rwW" ..
+    "L1AF0Pm4v2xkK0FlqO20GJBeYV2WSzg+sZQxH8kMGjuS5bUESJ4HkWMr2w5gU3Z3PxbA1F4HlWwYM97WH/YMpuWg2AYWu1y3psbzkrfKfN71tZ" ..
+    "SldDC+9iQRmotU8K83g1FZYOoWfD5T52afVDUBDFQmih/8VteDQMoE8Vv5NuUY6FOVy2w/8mnaIBKt+t88OVuYqoSSv4zYWXNWC8PdlKl4RxP1" ..
+    "bQ4Qtew43afGt9SRgF4VTr4Cq3xbD9BKtisMdyCeD+6Ga2UULYIoyccOSHTRUb6mhpoI9246Z7wR2HgyiPrwLCQUY8fxWT+UHQuLZ0GOFjEARB" ..
+    "EARBEARBEARBEARBEARBEARBsFv+AHuLn319je8TAAAAAElFTkSuQmCC",
+  Miscellaneous = "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqG" ..
+    "QAAAIISURBVHhe7dqhTgNBFEbhSiQSiUQikUgeAYlEIisrSJA8ApJH4BGQSCQSiUSQ/JdMMgmbm3a3O53pXOB8yThY4KZsZ7ZnsQAAAAAAAAAA" ..
+    "AABqMrNjMzsfrBP/NWhA0oWkF1tD0quZXfnvQQVmdijpwQ99HUlPZnbkr4FCaZiS3vygx0j64LZUiaRHP+BtSHr218JMki79YGda+muGkf5F05" ..
+    "uWma2irnwrKSbp019zYqV5nPpZVSfpxv+y+CHp3s+smvzKx4S05fWzq0LStf9hWGvlZ1dFPjliWrtDXT6sYIO0hTWzAz+3qvKtyO8CQq28iykm" ..
+    "6UvSrb/u2MoblLbD/y3yUIqlxxf+mpghvRI3PXybIuk9PUPy18RM6WBUcitqto38jySd5cfNk9Irn+E3kG9Hd37gQ/mRNbed1tJZJu9W0pv0Mp" ..
+    "9t2LkAQAdUCp1QKXRCpdARlUJnVAod/elKYd9KqogOlcK+F1VEBFQRATR7okoVsTWqiM7aHSKpIsaFrSJKPhocKqkU9r1CVxH5lyxGpbAjKoUA" ..
+    "qBQCoFIIgEohECoFAMCuqCs6oa7ohLqiI+qKzqgrOqKuKKwiaq3AdQVVRARUEQE0e4JLFbE1qojO2h3+qCLGha0iaq2SjzSHWtYVoauIWvIfW4" ..
+    "y6YkfUFQFQVwRAXREAdUUg1BUAAAAAAAAAACCqb9EvK9vzh5s3AAAAAElFTkSuQmCC",
+  Scripts = "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqG" ..
+    "QAAAR8SURBVHhe7ZwviBVRFMY3GjcabW40bhQsi2kxbTSKySQbDYIGZW0WQQVxbRZBmzYRg2DZuNEgYlNcme/KgTMwfs7/e9+8c9bzg1feO/fO" ..
+    "982d++fN/bOxEQRBEARBEARBEARBEARBEARBk5TSuZTSxRGfc5w2GEFK6azewFsADgG8BfApZSDpNZ9DyTcKqEFKaRPAHoDHAL7zzVslcj0t5G" ..
+    "v/XYHoTX/NN2WdADjSwthkvacCfdrvAPjC5i0B4KfUyFNVK+TJsn7jGSkI7TPOsB83iHgAL9ncXAAca4c6+OG0c9FBgM9mSUcek9C2WApNRkI7" ..
+    "MmrhfKdQD121Fj4E8J6vOYTLQgBwg420IU2TjoL2ljIpNTOltKsFcsya2gBwwPmYpqqqb2yiiYyC5KZzunUAYFsfAmn3WwHwe6kHJBsAl9lAjV" ..
+    "bnrGZlVaSUtvqGxwDucxqTAHjK4gUAXz2MKgB8Zu3KO441CYBHrFwA8IZjLZJSesLaBQCvONYkOn7+BwC3OdYiXfpTSnc51iQ9Bm5xrEW863dv" ..
+    "wLt+9wa863dvwLt+9wa863dvwLt+9wa863dvwLt+9wa8659tQF5h64SKTAme5d+noFOgB5rfnSlvMufqN8McA3KzmoE6T7DNcWPQt5pHlN8nju" ..
+    "tijn5TzDHQNjGiE+TXOLYPnWjpWuIyqhbM0W+KOQa02WlFZq7GvMbuuW7UAKXTgLT5PU+u3ECZy23tF7S975z813wvcLou5ug3xVwDMoHetxSx" ..
+    "rV9oa++b6G9bzTRDzNVvhhwDupSlczVFs18YaO8lVmrFqHa/SY5+E5QwMLSqAsBH/o4YfS2mhP61UsqArufpfMLb0PhdzmsKpfSvjZIGhvqFJn" ..
+    "Pa+zZK6l8LpQ0M9QvC3Pa+jdL6F2dVBnr6hax8mVXpX4xVGgBwBcAPyQzACYCbHJPLKvUvwhIGAFzi70qxhP6V4t2Ad/3uDXjX796Ad/3uDXjX" ..
+    "796Ad/3uDXjX796Ad/3uDXjXn2VAZ7dGb54bi25xlfdJrbNqTXL0myDHQN/ccAlkmQpfk8nRb4IcA0vsqOdrMjn6TZBjoOQu9zakKeJrMjn6TZ" ..
+    "BjYGiSPQed1N/hazI5+k3g3YB3/e4NeNfv3oB3/e4NeNcvI5kHrFwA8IJjLQLgHmsXADzjWJN0rWCQ0Q3HWqRnKOzmrIjrrLxGNktwvCVSSler" ..
+    "qvrFugUAzzneJLqO54QN1OhZnibOCqqR/wd9R9UIAM5zOrPwjpc29I+RbCMa/HO0CmTJekppf8yLv6qqPnB60+h6/0FjTbTtlRHIboklhk10ia" ..
+    "OcQSdn0b2csuZUY4vqWQQ1PakQGNmYoRvt6qOHm5/medF//dY4+njyIX1NdDn8WmpoEbQm9LatVtFFwaN31phGO7ms2rAU2uTss4dTgcVzo2u0" ..
+    "ubo6ZkOge7R/kMNUJ3WIpdHjM2XVtb9OtiR6dqcUSL27vXihaIcuU577Vo/ONIc8mV0jnb6PnsRbpzv9TUoQBEEQBEEQBEEQBEEQBIFp/gDeYQ" ..
+    "JnrsrM1gAAAABJRU5ErkJggg==",
+  Settings = "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqG" ..
+    "QAAAbLSURBVHhe7Z09yCRFEIYvNLxMQ0NDQ8MLDAwNDQ0NDQ3FxETQQFBMzkBUMDARzBRMRFTEQA4VFBM18CcRFaSr5f2oOZp3u6prdmd3ZpZ6" ..
+    "YDnYr3ump6q7/rpn79atJEmSJEmSJEmSJIlSa32k1nqn1voo/y05MyLybG0QkZe5TXImdOYfICJPcNvkDPDsb3ie2yZnAIJmySupgEuQCliZVM" ..
+    "DKpAJWJhWwMqmAlUkFDEBCJCIf41NrfY7/fiqXVECt9cnmWZ7mv28OCJ+lIiJ3ud0pXEoBxn0Wn1CLIiKf8ojBKUrQFfWazsR/+NoMxoD7ichT" ..
+    "tdYH+HoRDOHj2r9w200hIl/xoCeiSqi13obwROQdEfmTrzMXEXlfRJ6ptT7E9+phCR9gAnD7TSEiL/KgW0ZKQJ0Hs4z7LQGEp+O7zfed8IQPoE" ..
+    "zusymw5L1VAHpKUGf3I7c9B1hVUHRnDCPhY3yhVbQqakJCStC2H/LfL4GI3ENpW8cREf7D/KybJaiE90ZtLCAQEflW//2+lPI1t4mgq+Et/r5l" ..
+    "d8KfiCghggoJDhlRjWm/J9ScIWo62ZfsVvgTpygB/SB0vuYcsF8Mx8nXjrB74U/MVYLO3EWzTmzeWzlKj6sR/oQq4Rt+UAab68cmTxGc7cz7iM" ..
+    "ivVyV8AAWUUr7jh50opfy39Ky3wGoopfzFY5gopfx7dUddvFBTREqt9XHuc04QforI3zyWCTVBQ4e/CxCV8ANO6My/qPAnROTBUsrvPKaJqzhr" ..
+    "pJmxGQ4eG+XAROipuJuPiDzGbSLoSujWm7Twt/3M18NzeqjLcHsPFTSqnKbAkC9gxXFfj14JfWLXq0Ajn+7s1+9D0Y5e5y5fw0NDzpsyQ4RBrr" ..
+    "BPh4yohp+kITRLdS+gq8QRakJCGyiasHX3GpBVc/tdYEU+SMq4bY9RgSyKzu7hatMc5ABERNx286jz7c6oyOzXus9iRPwNHK4z5n2ZISv0jGzp" ..
+    "qSCGZmfaLNdP1zETd/hejLVql95vPjuW0+xtxjAayZhYu1rYdvQUocmVa4p06/KAqNncDLrZccDoDL+1coDW/t14X+N6r+jmzmTUgLhDw4HSN4" ..
+    "tjS0czsDv79XohO+yZsIhDtSbPnLD2LOibKQgtEZ2YHxF5iUcORvZ/4Ljdmct4K2kkSD2E1eNNftbOB/IJTZRZeBltlJEdhXnhPkCV4q6cHs4e" ..
+    "hFt1tfzXHBbNoK13suYiIp/ztVusksCxR0GcIzLuaiqlvMEdjmHk78JYkcFcRivAypwjkVMPZ9yuAkTkbe5wJO59wmjF8WRKKV/ytVssuw3HzG" ..
+    "0jqE3u4QpGbf0SuKZuFk6CEqaU8hlft8VSdCRy6WEV2LAyuG0Laj/cZy4aCs/2Wy66pNnrH3xE5BUeEBgJEnE292kYli9aEM87EZV7LUdxOD90" ..
+    "8Lz80YBlWeHPhQc/we0YKwTUuD68OeJcZxhROYnc8uHluXASITeTdRznTTQ0Eh6wqppgFFENcpHwBFgdaxljiXLbFhWAlYlCgPcsJWoG3J35IJ" ..
+    "JNW1XYkfncHNZMHoWiwErIWlTBsLmInGB3I+8SuMoHVhK2u02ZQVFreOjJSaKOAnad78Ho6usqcbGk6pJYziySpqswrFLCLKLHDK1yS8RxbxI1" ..
+    "EQdEbDE4ZjOe0UkwFL4q3AocjkoEV8erIY2ikRZklJZpGDC0+RPYvOfODW7esGms+r4SfjCNcHDmf6gIZO1WpNTDS9oiQcOm8Ta6o6aI0Sipl4" ..
+    "GGXuBoUTPnhb37c76MlxiVUn5eM8EppXzCY5qYYyY3jefggIjggOzFo4xa6xc8FmL26twseq6za4pAKeWnS60EfVfhIx4DETpRtytE5AN+yhZd" ..
+    "JWeddepwTZsPSik/cL/dY+UEDFaJ+oxFVwNMHGZ1JIoCx+7CbZKo8FtUUOg3K6rpoXmE6YMsrkIJxwi/Rd8Rnn75JKyM5l3hk37+YNdKGAlfRH" ..
+    "7j70boOVBsjyLuf1VEXhCR15uKaOgnbVpE5A/+rmWXSggI/6ZAptFRyC6fCZQghu8x70oJUeE37ZEteyWLxdGVcr9ccTVKsHaUJlj4Laf8rEAU" ..
+    "/fmDbnkhooQ5Bb5VsPYAgCf8FjVLkR2uMKrY4TmdkRIwJu6zKazBR4XPNL8XNyuaoehpVpnDUwIcPLffFD37f6zwmcZpd3/fR0TeXep/1LCUsP" ..
+    "nNGS283d/P1ZBx6az2QMnKovaZd+TUjIVzkavlUgpIDFIBK5MKWJlUwMqkAlYmFbAyqYCVcQ5RpQIugfUqU6TWkywEv7N2lneyEp/pnbVNvJOV" ..
+    "JEmSJEmSJEkS5H9MhfTbHLAuRAAAAABJRU5ErkJggg==",
+  Search = "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqG" ..
+    "QAAAR8SURBVHhe7Z0tbBVBEMcrK5GVlchKJBJZiaxEViKfQyKRlcgmmJomSCQJBldkcUjUzZI/mWuOP+9u5u7dx9y9+SUvIW3n3t7O7nzt3HFy" ..
+    "kiRJkiRJkiRJkiRJkiQLU0p5Xkp5WX9E5AX/TTICpZRnIvJaRD6KyOfiQES+isidiLwppZzzNRODUsoZJg+TyJM7BCiklLLDruHvShroan8nIr" ..
+    "95EscCOyl3BVFKORWRaxH5xRM2BVAwFA2F81iODnWgP3iS5gAKh3/hMR0N6iQXR0Te89g2j4h84IlYEhG5PQqTpI7WFU52ISKPuE7j853/pi96" ..
+    "je06aHW2gyZfJ/namiAouJRypXlD72hK/dE2d0Jfs6NOEpM+eEI0iUMe4EYXySlfa9XoRLqYIkzUxO6Rv6sNLBa+xmrReo0LXa2dZmYo6n/gbF" ..
+    "1g0fA1VofafdfK08mZfOvr7jJRH3LB8qvCa3rm3vJw1DyGfWBRsOxq0KKaWV5Y6ia9O2G1uwAZJt8JozZ/crPThhbnOkFUxHLh0dXfGYfr7ydx" ..
+    "uF7UR5lhqoi8YtnQlFLe8k3sYcdySwATwwNjsFNYLjQi8oVvoolGRouZHsYKT9WXhRlvJzA/fANMtBjbswuQz7BcSKwQT21/uNVk+YK5Q+XBOL" ..
+    "bzHctEQM+NW0GhjmVC4jjhumKZCKC1hQe6h9HqU5PBI97DGctEwVE2id1ZYTlgRBMsEwnrvCJ8PmBFEzh1YplIiMgNj5kIaT6fwArhETeJ6oBr" ..
+    "HPWhEMljK44Q9IZlIuHI4GMrAEeAPOImS1U+vVihaHgFWKdfKFGwTCQsH4CjTZYJBaqbPOgm0ZMZR0PwJcuEg0e8h3BliBpHOSL+cwhWMhM1lr" ..
+    "ZyGGXR8wsXjlJ0yKKW1auKIiLLhMSKJKL6Acv+R4/gnrCyYRDNlnqOUMNnwU2simi0jNjTQBC5iPgfzj7Q2UM67DzE+trse6ulE3P1r64zwkrI" ..
+    "wNwtKW1lhqqqHvhnTLQjVBdWaRfMFRF5FkQb0RoI3HicMZgjvbeOSbtY5eqvcXaeoR190uTMCgramNtMjo7HwQFVwmQ7wWMOW5g9UBgdb4c0mO" ..
+    "qJxT5jqKmq6hNfZ7V4TFGNZqSj1lx0J/7k7+pCRO5XbX6aaBNsZ42I0dr8QcnPoa8/0MWwGSWcW5XSffR98wk9KWk+n2CxNSVcHDIp6KpQh4qC" ..
+    "304VU/8bmW2vXeZla0rATjj4weq52ZoSYJs7y78R2ZQSgLNoNxlVVd2LyDf+eRebU4K+smYS290GMuP6VTW6GzvPgpnNKQEg65zaN+hLPpCU/T" ..
+    "N5qYQGGkKO6h90clGObm0vTyUQOiH1GxN7h6598weQSuig8a7Qyzr2b360LfLgd4imEgKQSghAKiEAqYQApBICkEoIQCohAKmEAKQSApBKCEAq" ..
+    "IQBDlcDXSQ5goBIma0I7SvoqIforG1ZJXyWwfDICXiXgZI5lk5HwKGGu5yKOli4lbPr/KIgE4n3tS/17nKot+GjDyclPkiRJkiRJkiSJyh9LSo" ..
+    "pwMAIw8QAAAABJRU5ErkJggg==",
+  Logo = "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqG" ..
+    "QAAAWDSURBVHhe7Z0tkNYwEIaRSCQSiUQikUgkEolEnjx3EolEIpFIJBKJRCKRuA2z37zfTG6vSZPtbpqmeWZOwNefNNvuz5s0ffRoMplMJhpC" ..
+    "CE9CCK9CCE/lbxNHuMOJ6FOIIKKvIYRnctuJISGExyGEGyL6G3f+FSL6R0R3/GTIfScbIaLXRPRbdvoSRPQnhPBOHmOiIITwnIi+yU4ugYh+EN" ..
+    "FLecxJAexGiOij7FQNRPRlBuoKiOhDys9r4fgQQrjlOCLPNwGcUhLRL9l5KeCaeB++w4tAfHgjz31qOH1EGlkEgvG9ToQhfsptUxDR9xDCi/gY" ..
+    "pwN+/g7uYRW4pZucGyGi97jLi0A9cb74wGmiV0dpDSuPMyScFnJ6KDshBbZVuQq4tuIUluMP1xvyOEMA+aAqWBLRW3kcDSjiaoP7c3mcQwL54L" ..
+    "bCHZimi/FxatNb1CHHlTU4U6n086YFE1zQvaeotsBjg3Fgj4/RPeyzkeYVgfTxlTzOFvjOz8WPHtpozpJMnAN+3uXuitxe1pXhKS0S+ZhuZe+c" ..
+    "TCzxlo0xSHO5a+VvS6zJ3JKo/VnjNkGZYbjdQfDxl7hDRJ/l7znwBH+WbU5hmalVUysTt8qxY0mDsx75ewmaWqWZ7K3MIlQdUQvHE3HuTZ3Cd/" ..
+    "eeWdwDoLMU+UmmZR6NJ1LWGpvPraxjsnpVNUjpatxNU6UR7bsXh/jfcrstKBRbTls33wAXUJmusiQTt2DJJbI7kNtZUCN71yYBSdYCUolM7AUb" ..
+    "XLYHuKqbJbK32VOYK1SQtvkFngxIGxc7oUXGdZW95bmvcL/JfVSkDNDiInOsSAk2/rcAzrbkyRl3A3gWVGvA5S3CT4Xc3hPuB9kGZlgDoFBKpo" ..
+    "Wcrch9PDmVAZByptpz5Vbu58mpDFCo1TRNhU9jAB7Ilw1I0Lpd4xsAleiqDMLbyH29Gd4A0ejWKiyZyP29OYMBiqQQhmUJub83QxvgOrpVyh4D" ..
+    "JMMaIB7dqqD5fJ5hDVAj/zJcnMljtGBIA8jRrRI4UMvjtGA4AyRGt1aBTs8Bu/pvy/DlUAZYGt3yBqN96rGMoQywNLrlCeoLdeczwxggM7rlgt" ..
+    "W47RAGyI1ueYBr2tz5zBAGWBndMgXXY9b2wxsgN7plDQQ902Lt0AZYG92yBJ1vPl/psAYoHN0yAUZ2md9/WAMUjm5tBtPJ3WZwHNIAnPXIarTk" ..
+    "TxmsXVdOOaQBtNTMUQWunc+cxgCIGTUBu8nsiDMZoLhS5imDcn8vTmOA0qBtNiu5kDMZYFWq8JqWnuMUBkhNgI3ZKitrOYUBkIYmsZCVtZzCAL" ..
+    "m3UqxkZS3DGyB1gQzatlvnM6n2DWOA1AA92tWkDTnOYIAH1a+HrKxlaAMsVb9esrKW0Q1wr/r1lJW1DG2AuPr1lpW1jG6AuPp1VzY17GYA/L/b" ..
+    "60Ci+u2185NvzlsaIDtTDYMk5hlJVP02kZVrwDSa7ORhSwMUzVazXh2F76yWsnIJNaunmL0uyz4u5YYkVusD4ZxNZeU1atYPMk+V0SEPCqIUW1" ..
+    "fI2mv9iSU0K2iZdn5Mb2vEedLtGnLwg5pVBs3igyeHub6e1gm14pDriGpWod3yRooHeCun6hp6k0Sud09RlsC4rzJYgHIVyH6f4po8mcF2XHA1" ..
+    "H04cejX1Pb8XsIYykzOv9JvQUw7dupbpipJVBmNqvhmzxnVxvQq3uNsqkK7s0RF7Gr5b4AqySmIM5+W1rgCub1EmXqL1ar9doPxyXjYYaoK/55" ..
+    "jGIbBIB4+U/naJsiC6yN41MjHTQwHYLYoPQxTd8UzTDy0cnVpRLMcRRMAuqZWFJbvJxKNRK3szXcjEowHZOytrIK3tSyYejaWsx2oywKQQxAf+" ..
+    "JvEnTF+ffn4yORz/Ac3ppqri3ktzAAAAAElFTkSuQmCC",
+}
+
+local ASSET_IMAGE = {}
+local assets_tried = false
+
+local function install_assets()
+  if assets_tried then return end
+  assets_tried = true
+  if type(writefile) ~= "function" then return end
+  for name, b64 in pairs(ASSET_B64) do
+    local path = ASSET_DIR .. "/" .. name .. ".png"
+    local ok = pcall(function()
+      if makefolder then pcall(makefolder, ASSET_DIR) end
+      writefile(path, b64decode(b64))
+    end)
+    if ok and type(getcustomasset) == "function" then
+      local ok2, id = pcall(getcustomasset, path)
+      if ok2 and type(id) == "string" and #id > 0 then
+        ASSET_IMAGE[name] = id
+      end
+    end
+  end
+end
+
+local function asset_of(name)
+  if not assets_tried then install_assets() end
+  return ASSET_IMAGE[name]
+end
+
+local function ui_image(parent, image, size, pos, tint, z)
+  if not image then return nil end
+  local label = make("ImageLabel", {
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    Size = size,
+    Position = pos,
+    Image = image,
+    ImageColor3 = tint or Color3.new(1, 1, 1),
+    ScaleType = Enum.ScaleType.Fit,
+    ZIndex = z or 2,
+  }, parent)
+  return label
+end
 local function vbar(parent, x, y, len, thick, rot, color, z)
   local b = make("Frame", {
     BackgroundColor3 = color,
@@ -629,6 +844,47 @@ local function draw_logo(parent, cx, cy, r, col)
     vbar(parent, (x1 + x2) / 2, (y1 + y2) / 2, math.sqrt(dx * dx + dy * dy),
       t * 1.45, math.deg(math.atan(dy, dx)), Theme.brand2, 4)
   end
+end
+
+-- icons are real PNGs when the executor can install them, drawn primitives otherwise
+local function place_icon(parent, name, size, pos, tint, z)
+  local image = asset_of(name)
+  if image then
+    return ui_image(parent, image, size, pos, tint, z)
+  end
+  local host = make("Frame", {
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    Size = size,
+    Position = pos,
+    ZIndex = z or 2,
+  }, parent)
+  local fn = NAV_ICONS[name]
+  if fn then
+    pcall(function()
+      fn(host, size.X.Offset / 2, size.Y.Offset / 2, tint or Color3.new(1, 1, 1))
+    end)
+  end
+  return host
+end
+
+local function place_logo(parent, size, pos, tint, z)
+  local image = asset_of("Logo")
+  if image then
+    return ui_image(parent, image, size, pos, tint, z)
+  end
+  local host = make("Frame", {
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    Size = size,
+    Position = pos,
+    ZIndex = z or 2,
+  }, parent)
+  pcall(function()
+    draw_logo(host, size.X.Offset / 2, size.Y.Offset / 2,
+      math.floor(size.X.Offset * 0.42), tint or Theme.brand)
+  end)
+  return host
 end
 
 local function add_refresher(fn)
@@ -748,7 +1004,7 @@ end
 
 local card_close
 
-local function card_open(tab, title, icon_fn)
+local function card_open(tab, title, icon_key)
   -- a card must never be nested inside another: close whatever is open first
   if tab.card then card_close(tab) end
   local card = make("Frame", {
@@ -770,16 +1026,12 @@ local function card_open(tab, title, icon_fn)
     LayoutOrder = 1,
   }, card)
   tab.card_order = 1
-  if icon_fn then
-    local icon = make("Frame", {
-      BackgroundTransparency = 1,
-      BorderSizePixel = 0,
-      Size = UDim2.fromOffset(22, 22),
-      LayoutOrder = 1,
-    }, header)
-    pcall(function()
-      icon_fn(icon, 11, 11, Theme.accent)
-    end)
+  if icon_key then
+    local icon = place_icon(header, icon_key, UDim2.fromOffset(22, 22),
+      UDim2.fromOffset(0, 0), Theme.accent, 1)
+    if icon then
+      icon.LayoutOrder = 1
+    end
   end
   local title_w = UI.measure(title, Enum.Font.GothamBold, 13) + 8
   ui_text(header, title, 13, Theme.text, Enum.Font.GothamBold,
@@ -1417,12 +1669,17 @@ local function switch_tab(name)
     local on = (entry.name == name)
     entry.button.BackgroundColor3 = on and Theme.nav_active or Theme.chip
     entry.button.TextColor3 = on and Theme.accent or Theme.dim
-    if entry.icon_host then
-      local icon_fn = NAV_ICONS[entry.name]
-      if icon_fn then
-        pcall(function()
-          icon_fn(entry.icon_host, 8, 8, on and Theme.accent or Theme.dim)
-        end)
+    local icon = entry.icon_host
+    if icon then
+      if icon.ClassName == "ImageLabel" then
+        icon.ImageColor3 = on and Theme.accent or Theme.dim
+      else
+        local icon_fn = NAV_ICONS[entry.name]
+        if icon_fn then
+          pcall(function()
+            icon_fn(icon, 8, 8, on and Theme.accent or Theme.dim)
+          end)
+        end
       end
     end
     if entry.label then
@@ -1476,13 +1733,8 @@ local function build_gui()
   }, topbar)
   corner(accent_line, 1)
 
-  local logo_host = make("Frame", {
-    BackgroundTransparency = 1,
-    BorderSizePixel = 0,
-    Position = UDim2.fromOffset(18, 11),
-    Size = UDim2.fromOffset(30, 30),
-  }, topbar)
-  draw_logo(logo_host, 15, 15, 12)
+  local logo_host = place_logo(topbar, UDim2.fromOffset(30, 30),
+    UDim2.fromOffset(18, 11), Theme.brand, 4)
 
   ui_text(topbar, "Spark", 15, Theme.text, Enum.Font.GothamBold,
     UDim2.fromOffset(56, 9), UDim2.fromOffset(140, 18))
@@ -1503,8 +1755,14 @@ local function build_gui()
   }, topbar)
   corner(search_host, 6)
   stroke(search_host, Theme.stroke, 1, 0.7)
-  vring(search_host, 15, 15, 10, Theme.dim, 4)
-  vbar(search_host, 19, 19, 6, 1.4, 45, Theme.dim, 4)
+  local mag = asset_of("Search")
+  if mag then
+    ui_image(search_host, mag, UDim2.fromOffset(16, 16),
+      UDim2.fromOffset(11, 6), Theme.dim, 4)
+  else
+    vring(search_host, 15, 15, 10, Theme.dim, 4)
+    vbar(search_host, 19, 19, 6, 1.4, 45, Theme.dim, 4)
+  end
   local search = make("TextBox", {
     BackgroundTransparency = 1,
     BorderSizePixel = 0,
@@ -1583,14 +1841,11 @@ local function build_gui()
   }, main)
   corner(user_card, 8)
   stroke(user_card, Theme.stroke, 1, 0.6)
-  local avatar = make("Frame", {
-    BackgroundColor3 = Theme.avatar,
-    BorderSizePixel = 0,
-    Position = UDim2.fromOffset(10, 12),
-    Size = UDim2.fromOffset(28, 28),
-  }, user_card)
-  corner(avatar, 14)
-  draw_logo(avatar, 14, 14, 7, Theme.online)
+  local avatar = place_logo(user_card, UDim2.fromOffset(28, 28),
+    UDim2.fromOffset(10, 12), Theme.online, 2)
+  if avatar then
+    corner(avatar, 14)
+  end
   ui_text(user_card, LocalPlayer.DisplayName or LocalPlayer.Name, 12, Theme.text,
     Enum.Font.GothamBold, UDim2.fromOffset(46, 12), UDim2.new(1, -56, 0, 16))
   ui_text(user_card, "Lifetime", 10, Theme.dim, Enum.Font.Gotham,
@@ -1626,7 +1881,7 @@ local function build_gui()
     tab.frame.Parent = content_host
   end
 
-  card_open(aim_tab, "General", icon_aimbot)
+  card_open(aim_tab, "General", "Aimbot")
   row_toggle(aim_tab, "Enabled", function() return Config.aimbot.enabled end, function(v)
     Config.aimbot.enabled = v
     if not v then
@@ -1638,7 +1893,7 @@ local function build_gui()
   end, function() return Config.aimbot.key end)
   row_keybind(aim_tab, "Aim key", function() return Config.aimbot.key end, function(v) Config.aimbot.key = v; aim_held = false; aim_toggle = false end, true)
   row_dropdown(aim_tab, "Key mode", { "Hold", "Toggle" }, function() return Config.aimbot.key_mode end, function(v) Config.aimbot.key_mode = v end)
-  card_open(aim_tab, "Targeting", icon_aimbot)
+  card_open(aim_tab, "Targeting", "Aimbot")
   row_slider(aim_tab, "FOV", 10, 600, 1, function() return Config.aimbot.fov end, function(v) Config.aimbot.fov = v end, "int")
   row_dropdown(aim_tab, "Target part", { "Head", "Torso", "Random" }, function() return Config.aimbot.target_part end, function(v) Config.aimbot.target_part = v; aim_state.target = nil; aim_state.random_target = nil; aim_state.random_part = nil end)
   row_slider(aim_tab, "Max distance", 50, 1500, 10, function() return Config.aimbot.max_distance end, function(v) Config.aimbot.max_distance = v end, "int")
@@ -1647,7 +1902,7 @@ local function build_gui()
   row_slider(aim_tab, "Prediction", 0, 1, 0.05, function() return Config.aimbot.prediction end, function(v) Config.aimbot.prediction = v end, "dec")
   row_slider(aim_tab, "Reaction ms", 0, 500, 10, function() return Config.aimbot.reaction_ms end, function(v) Config.aimbot.reaction_ms = v end, "int")
   row_slider(aim_tab, "Switch delay ms", 0, 1000, 10, function() return Config.aimbot.switch_delay_ms end, function(v) Config.aimbot.switch_delay_ms = v end, "int")
-  card_open(aim_tab, "Humanize", icon_aimbot)
+  card_open(aim_tab, "Humanize", "Aimbot")
   row_slider(aim_tab, "Smoothness", 0, 100, 1, function() return Config.aimbot.smoothness end, function(v) Config.aimbot.smoothness = v end, "int")
   row_toggle(aim_tab, "Humanize", function() return Config.aimbot.humanize end, function(v) Config.aimbot.humanize = v end)
   row_slider(aim_tab, "Jitter", 0, 10, 0.5, function() return Config.aimbot.jitter end, function(v) Config.aimbot.jitter = v end, "dec1")
@@ -1655,9 +1910,9 @@ local function build_gui()
   row_color(aim_tab, "FOV color", function() return Config.aimbot.fov_color end, function(v) Config.aimbot.fov_color = v end)
 
   card_close(aim_tab)
-  card_open(vis_tab, "Chams", icon_visuals)
+  card_open(vis_tab, "Chams", "Visuals")
   row_toggle(vis_tab, "Enabled", function() return Config.esp.enabled end, function(v) Config.esp.enabled = v end)
-  card_open(vis_tab, "Elements", icon_visuals)
+  card_open(vis_tab, "Elements", "Visuals")
   row_toggle(vis_tab, "Box", function() return Config.esp.box end, function(v) Config.esp.box = v end)
   row_toggle(vis_tab, "Name", function() return Config.esp.name end, function(v) Config.esp.name = v end)
   row_toggle(vis_tab, "Health", function() return Config.esp.health end, function(v) Config.esp.health = v end)
@@ -1665,12 +1920,12 @@ local function build_gui()
   row_toggle(vis_tab, "Tracer", function() return Config.esp.tracer end, function(v) Config.esp.tracer = v end)
   row_toggle(vis_tab, "Skeleton", function() return Config.esp.skeleton end, function(v) Config.esp.skeleton = v end)
   row_toggle(vis_tab, "Head dot", function() return Config.esp.head_dot end, function(v) Config.esp.head_dot = v end)
-  card_open(vis_tab, "Filters", icon_visuals)
+  card_open(vis_tab, "Filters", "Visuals")
   row_check(vis_tab, "Team check", function() return Config.esp.team_check end, function(v) Config.esp.team_check = v end)
   row_check(vis_tab, "Visible only", function() return Config.esp.visible_only end, function(v) Config.esp.visible_only = v end)
   row_slider(vis_tab, "Max distance", 50, 2000, 10, function() return Config.esp.max_distance end, function(v) Config.esp.max_distance = v end, "int")
   row_slider(vis_tab, "Update rate", 10, 60, 1, function() return Config.esp.update_rate end, function(v) Config.esp.update_rate = v end, "int")
-  card_open(vis_tab, "Chams style", icon_visuals)
+  card_open(vis_tab, "Chams style", "Visuals")
   row_color(vis_tab, "Box color", function() return Config.esp.box_color end, function(v) Config.esp.box_color = v end)
   row_color(vis_tab, "Name color", function() return Config.esp.name_color end, function(v) Config.esp.name_color = v end)
   row_color(vis_tab, "Health color", function() return Config.esp.health_color end, function(v) Config.esp.health_color = v end)
@@ -1680,14 +1935,14 @@ local function build_gui()
   row_slider(vis_tab, "Thickness", 1, 4, 1, function() return Config.esp.thickness end, function(v) Config.esp.thickness = v end, "int")
   row_slider(vis_tab, "Text size", 10, 20, 1, function() return Config.esp.text_size end, function(v) Config.esp.text_size = v end, "int")
 
-  card_open(vis_tab, "Chams", icon_visuals)
+  card_open(vis_tab, "Chams", "Visuals")
   row_toggle(vis_tab, "Enabled", function() return Config.chams.enabled end, function(v) Config.chams.enabled = v end)
   row_dropdown(vis_tab, "Mode", { "Highlight", "Material" }, function() return Config.chams.mode end, function(v) Config.chams.mode = v; clear_chams() end)
   row_dropdown(vis_tab, "Parent", { "Lighting", "Camera" }, function() return Config.chams.parent end, function(v) Config.chams.parent = v; clear_chams() end)
   row_check(vis_tab, "Team check", function() return Config.chams.team_check end, function(v) Config.chams.team_check = v end)
   row_slider(vis_tab, "Max distance", 50, 2000, 10, function() return Config.chams.max_distance end, function(v) Config.chams.max_distance = v end, "int")
   row_slider(vis_tab, "Update rate", 5, 30, 1, function() return Config.chams.update_rate end, function(v) Config.chams.update_rate = v end, "int")
-  card_open(vis_tab, "Chams style", icon_visuals)
+  card_open(vis_tab, "Chams style", "Visuals")
   row_color(vis_tab, "Fill color", function() return Config.chams.fill_color end, function(v) Config.chams.fill_color = v end)
   row_color(vis_tab, "Outline color", function() return Config.chams.outline_color end, function(v) Config.chams.outline_color = v end)
   row_color(vis_tab, "Hidden fill", function() return Config.chams.hidden_fill_color end, function(v) Config.chams.hidden_fill_color = v end)
@@ -1698,7 +1953,7 @@ local function build_gui()
   row_dropdown(vis_tab, "Depth mode", { "Always", "Occluded" }, function() return Config.chams.depth_mode end, function(v) Config.chams.depth_mode = v end)
 
   card_close(vis_tab)
-  card_open(misc_tab, "Freecam", icon_misc)
+  card_open(misc_tab, "Freecam", "Miscellaneous")
   row_toggle(misc_tab, "Enabled", function() return Config.freecam.enabled end, function(v)
     Config.freecam.enabled = v
     if v then
@@ -1712,19 +1967,19 @@ local function build_gui()
   row_slider(misc_tab, "Sensitivity", 0.05, 1, 0.05, function() return Config.freecam.sensitivity end, function(v) Config.freecam.sensitivity = v end, "dec")
   row_note(misc_tab, "WASD moves, Space/Ctrl up/down, Shift boosts. Character movement locks while freecam is active.")
 
-  card_open(misc_tab, "Zoom", icon_misc)
+  card_open(misc_tab, "Zoom", "Miscellaneous")
   row_toggle(misc_tab, "Enabled", function() return Config.zoom.enabled end, function(v) Config.zoom.enabled = v end, function() return Config.zoom.key end)
   row_keybind(misc_tab, "Zoom key", function() return Config.zoom.key end, function(v) Config.zoom.key = v end, true)
   row_slider(misc_tab, "Zoom FOV", 10, 80, 1, function() return Config.zoom.fov end, function(v) Config.zoom.fov = v end, "int")
   row_slider(misc_tab, "Smoothness", 0, 100, 1, function() return Config.zoom.smoothness end, function(v) Config.zoom.smoothness = v end, "int")
 
-  card_open(misc_tab, "Recoil", icon_misc)
+  card_open(misc_tab, "Recoil", "Miscellaneous")
   row_toggle(misc_tab, "No recoil", function() return Config.recoil.enabled end, function(v) Config.recoil.enabled = v; RECOIL["until"] = 0 end)
   row_slider(misc_tab, "Strength", 0, 100, 5, function() return Config.recoil.strength end, function(v) Config.recoil.strength = v end, "int")
   row_slider(misc_tab, "Window ms", 50, 500, 10, function() return Config.recoil.window end, function(v) Config.recoil.window = v end, "int")
   row_note(misc_tab, "No recoil cancels camera pitch/yaw kick after a shot. Server-side spread is untouched.")
 
-  card_open(misc_tab, "World", icon_misc)
+  card_open(misc_tab, "World", "Miscellaneous")
   row_toggle(misc_tab, "Full bright", function() return Config.misc.full_bright end, function(v)
     Config.misc.full_bright = v
     set_full_bright(v)
@@ -1732,7 +1987,7 @@ local function build_gui()
   row_note(misc_tab, "Locks Lighting.Brightness/Ambient/OutdoorAmbient and disables GlobalShadow. Original values are restored when you turn it off.")
 
   card_close(misc_tab)
-  card_open(settings_tab, "Interface", icon_settings)
+  card_open(settings_tab, "Interface", "Settings")
   row_keybind(settings_tab, "Menu key", function() return Config.ui.key end, function(v) Config.ui.key = v end)
   row_toggle(settings_tab, "Auto-save", function() return Config.ui.auto_save end, function(v) Config.ui.auto_save = v end)
   row_color(settings_tab, "Accent color", function() return theme_accent end, function(v)
@@ -1740,7 +1995,7 @@ local function build_gui()
   end)
   row_note(settings_tab, "Accent is live - it repaints the whole menu and is remembered in spark/accent.txt.")
   card_close(settings_tab)
-  card_open(scripts_tab, "Config", icon_scripts)
+  card_open(scripts_tab, "Config", "Scripts")
   row_action(scripts_tab, "Save now", "save", function()
     if not save_config then return end
     notify("Config saved", "spark/config.json written", save_config(true) and "ok" or "err")
@@ -1755,7 +2010,7 @@ local function build_gui()
     reset_config()
     notify("Defaults restored", "every module back to factory settings", "warn")
   end)
-  card_open(scripts_tab, "Session", icon_scripts)
+  card_open(scripts_tab, "Session", "Scripts")
   row_action(scripts_tab, "Disable all modules", "disable", function()
     Config.aimbot.enabled = false
     Config.esp.enabled = false
@@ -1794,16 +2049,8 @@ local function build_gui()
     }, tab_bar)
     corner(btn, 6)
     hover_fx(btn, Theme.chip, Theme.nav_active, Theme.dim, Theme.subtext)
-    local icon_host = make("Frame", {
-      BackgroundTransparency = 1,
-      BorderSizePixel = 0,
-      Position = UDim2.fromOffset(9, 6),
-      Size = UDim2.fromOffset(16, 16),
-    }, btn)
-    local icon_fn = NAV_ICONS[tab.name]
-    if icon_fn then
-      pcall(function() icon_fn(icon_host, 8, 8, Theme.dim) end)
-    end
+    local icon_host = place_icon(btn, tab.name, UDim2.fromOffset(16, 16),
+      UDim2.fromOffset(9, 6), Theme.dim, 2)
     ui_text(btn, tab.name, 11, Theme.dim, Enum.Font.Gotham,
       UDim2.fromOffset(32, 0), UDim2.new(1, -36, 1, 0))
     tab_buttons[#tab_buttons + 1] = {
@@ -2189,13 +2436,13 @@ end
 local function update_esp(dt)
   if not Config.esp.enabled then
     if next(esp_cache) then clear_esp() end
-    last_esp_targets = 0
+    RATE.targets = 0
     return
   end
-  esp_accum = esp_accum + dt
+  RATE.esp = RATE.esp + dt
   local interval = 1 / clamp(Config.esp.update_rate, 5, 60)
-  if esp_accum < interval then return end
-  esp_accum = 0
+  if RATE.esp < interval then return end
+  RATE.esp = 0
   local cam = get_camera()
   if not cam then return end
   local seen = {}
@@ -2344,7 +2591,7 @@ local function update_esp(dt)
   for player, o in pairs(esp_cache) do
     if not seen[player] then hide_esp(o) end
   end
-  last_esp_targets = count
+  RATE.targets = count
 end
 
 local function restore_material(o)
@@ -2422,10 +2669,10 @@ local function update_chams(dt)
     if next(cham_cache) then clear_chams() end
     return
   end
-  cham_accum = cham_accum + dt
+  RATE.chams = RATE.chams + dt
   local interval = 1 / clamp(Config.chams.update_rate, 5, 30)
-  if cham_accum < interval then return end
-  cham_accum = 0
+  if RATE.chams < interval then return end
+  RATE.chams = 0
   local cam = get_camera()
   if not cam then return end
   local seen = {}
@@ -2839,8 +3086,8 @@ save_config = function(manual)
   end)
   if not ok or not encoded then
     if manual then
-      status_override = "save failed"
-      status_until = os.clock() + 2
+      STATUS.text = "save failed"
+      STATUS["until"] = os.clock() + 2
     end
     return false
   end
@@ -2853,14 +3100,14 @@ save_config = function(manual)
   if ok2 then
     dirty = false
     if manual then
-      status_override = "config saved"
-      status_until = os.clock() + 2
+      STATUS.text = "config saved"
+      STATUS["until"] = os.clock() + 2
     end
     return true
   end
   if manual then
-    status_override = "save failed"
-    status_until = os.clock() + 2
+    STATUS.text = "save failed"
+    STATUS["until"] = os.clock() + 2
   end
   return false
 end
@@ -2871,8 +3118,8 @@ load_config = function(manual)
   end)
   if not ok or not data then
     if manual then
-      status_override = "no config file"
-      status_until = os.clock() + 2
+      STATUS.text = "no config file"
+      STATUS["until"] = os.clock() + 2
     end
     return false
   end
@@ -2881,8 +3128,8 @@ load_config = function(manual)
   end)
   if not ok2 or type(decoded) ~= "table" then
     if manual then
-      status_override = "config decode failed"
-      status_until = os.clock() + 2
+      STATUS.text = "config decode failed"
+      STATUS["until"] = os.clock() + 2
     end
     return false
   end
@@ -2896,8 +3143,8 @@ load_config = function(manual)
   RECOIL["until"] = 0
   if FC.active and not Config.freecam.enabled then stop_freecam() end
   if manual then
-    status_override = "config loaded"
-    status_until = os.clock() + 2
+    STATUS.text = "config loaded"
+    STATUS["until"] = os.clock() + 2
   end
   return true
 end
@@ -2923,8 +3170,8 @@ reset_config = function()
   aim_state.random_part = nil
   set_full_bright(Config.misc.full_bright)
   mark_dirty()
-  status_override = "defaults restored"
-  status_until = os.clock() + 2
+  STATUS.text = "defaults restored"
+  STATUS["until"] = os.clock() + 2
 end
 
 local function update_status()
@@ -2934,14 +3181,14 @@ local function update_status()
   if Config.aimbot.enabled then
     aim_text = aimbot_active() and "aim" or "armed"
   end
-  if status_override and os.clock() < status_until then
-    status_left.Text = status_override
+  if STATUS.text and os.clock() < STATUS["until"] then
+    status_left.Text = STATUS.text
   else
     status_left.Text = string.format("cbae / degrade  |  esp %s  |  chams %s",
       Config.esp.enabled and "on" or "off",
       Config.chams.enabled and "on" or "off")
   end
-  status_right.Text = string.format("fps %d  |  targets %d  |  %s", fps, last_esp_targets, aim_text)
+  status_right.Text = string.format("fps %d  |  targets %d  |  %s", fps, RATE.targets, aim_text)
 end
 
 connect(UserInputService.InputBegan, function(input, gameProcessed)
@@ -3090,15 +3337,15 @@ end
 connect(RunService.Heartbeat, function(dt)
   if unloaded then return end
   if dirty and Config.ui.auto_save then
-    dirty_accum = dirty_accum + dt
-    if dirty_accum >= 2 then
-      dirty_accum = 0
+    RATE.dirty = RATE.dirty + dt
+    if RATE.dirty >= 2 then
+      RATE.dirty = 0
       save_config(false)
     end
   end
-  status_accum = status_accum + dt
-  if status_accum >= 0.4 then
-    status_accum = 0
+  RATE.status = RATE.status + dt
+  if RATE.status >= 0.4 then
+    RATE.status = 0
     update_status()
   end
 end)
@@ -3185,12 +3432,12 @@ local api = {
   set_full_bright = set_full_bright,
   aim_active = aimbot_active,
   version_info = function()
-    return { build = "1.4", ui = "vector", features = {
+    return { build = "1.5", ui = "vector", features = {
       "mouse aim keybind", "freecam", "zoom", "no recoil",
       "full bright", "aimbot", "esp", "chams",
       "live accent theming", "search filter", "toasts",
       "row hover", "card reveal", "tweened open/minimize",
-      "auto-sizing layout", "named configs",
+      "image icons", "auto-sizing layout", "named configs",
     } }
   end,
 }
