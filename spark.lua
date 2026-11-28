@@ -73,6 +73,36 @@ local function bind_down(bind)
   return ok and down and true or false
 end
 
+-- live down-state tracked from InputBegan/InputEnded. polling the executor's
+-- IsMouseButtonPressed is unreliable on several executors (and the game can
+-- swallow the press), so binds are tracked by signal instead and only fall
+-- back to polling. gameProcessed is deliberately ignored: InputBegan fires
+-- for every input regardless, which is exactly what a mouse bind needs.
+local bind_state = {}
+
+local function track_bind(input, down)
+  local t = input and input.UserInputType
+  if not t then return end
+  if t == Enum.UserInputType.Keyboard then
+    local k = input.KeyCode
+    if k and k ~= Enum.KeyCode.Unknown then bind_state[k] = down end
+  elseif t == Enum.UserInputType.MouseButton1
+    or t == Enum.UserInputType.MouseButton2
+    or t == Enum.UserInputType.MouseButton3 then
+    bind_state[t] = down
+  end
+end
+
+local function clear_bind_state()
+  for k in pairs(bind_state) do bind_state[k] = nil end
+end
+
+local function bind_live(bind)
+  if not bind then return false end
+  if bind_state[bind] then return true end
+  return bind_down(bind)
+end
+
 local function text_focused()
   local ok, box = pcall(function()
     if UserInputService.GetFocusedTextBox then
@@ -160,7 +190,9 @@ local function default_config()
       enabled = false,
       box = true,
       name = true,
+      equip = true,
       health = true,
+      hp = true,
       distance = true,
       tracer = false,
       tracer_origin = "Bottom",
@@ -305,6 +337,26 @@ local function get_camera()
   return workspace.CurrentCamera
 end
 
+-- what a player is holding: tools equip into the character, not the backpack
+local function equipped_name(char)
+  if not char then return "-" end
+  local tool = nil
+  pcall(function()
+    if char.FindFirstChildOfClass then
+      tool = char:FindFirstChildOfClass("Tool")
+    end
+  end)
+  if not tool then
+    pcall(function()
+      if char.FindFirstChildWhichIsA then
+        tool = char:FindFirstChildWhichIsA("Tool")
+      end
+    end)
+  end
+  if not tool or not tool.Name or tool.Name == "" then return "-" end
+  return tool.Name
+end
+
 local function get_character(player)
   local char = player.Character
   if not char or not char.Parent then return nil end
@@ -377,15 +429,15 @@ local hooked_tools = setmetatable({}, { __mode = "k" })
 
 local fps_smooth = 60
 local fov_circle = nil
-local last_shot = -10
-local render_name = random_string(18)
+
+
 local gui = nil
 local main = nil
-local status_left = nil
-local status_right = nil
+
+
 local tab_list = {}
 local tab_buttons = {}
-local active_tab = "Aimbot"
+
 local refreshers = {}
 
 
@@ -420,6 +472,11 @@ local BRIGHT = { applied = false, backup = nil }
 -- grouped timers/counters so the top-level local budget stays under Luau's cap
 local RATE = { esp = 0, chams = 0, targets = 0, dirty = 0, status = 0 }
 local STATUS = { text = nil, ["until"] = 0 }
+-- more grouped state: keeps the top-level local count under Luau's 200 cap
+local RATE_NAMES = { last_shot = -10, render_name = random_string(18) }
+local TAB_STATE = { active = "Aimbot" }
+local THEME_LIVE = { accent2 = Theme.accent2 }
+local STATUS_UI = { left = nil, right = nil }
 local FC = {
   active = false, pos = Vector3.new(0, 0, 0), yaw = 0, pitch = 0,
   saved_type = nil, saved_mouse = nil, saved_icon = nil, saved_speed = nil,
@@ -427,7 +484,7 @@ local FC = {
 }
 local ZM = {
   active = false, restoring = false, base_fov = nil,
-  restore_start = 0, prev_key = false,
+  restore_start = 0, prev_key = false, last_set = nil,
 }
 
 
@@ -1485,7 +1542,7 @@ end
 -- ---- live accent theming (ThemeProvider pattern: repaint + persist) ----
 local ACCENT_FILE = "spark/accent.txt"
 local theme_accent = Theme.accent
-local theme_accent2 = Theme.accent2
+
 
 local COLOR_PROPS = {
   "BackgroundColor3", "TextColor3", "ScrollBarImageColor3", "Color",
@@ -1552,11 +1609,11 @@ end
 
 set_accent = function(color)
   if typeof(color) ~= "Color3" then return end
-  local old1, old2 = theme_accent, theme_accent2
+  local old1, old2 = theme_accent, THEME_LIVE.accent2
   Theme.accent = color
   Theme.accent2 = lighten_color(color, 0.08)
   theme_accent = color
-  theme_accent2 = Theme.accent2
+  THEME_LIVE.accent2 = Theme.accent2
   Theme.online = color
   repaint_accent(old1, old2, color, Theme.accent2)
   -- refresh rows so chips/pills/track fills pick it up
@@ -1661,7 +1718,7 @@ local function find_tab_obj(name)
 end
 
 local function switch_tab(name)
-  active_tab = name
+  TAB_STATE.active = name
   for _, tab in ipairs(tab_list) do
     tab.frame.Visible = (tab.name == name)
   end
@@ -1689,6 +1746,44 @@ local function switch_tab(name)
   if nav_repaint then pcall(nav_repaint) end
   close_popup()
   reveal_cards(find_tab_obj(name))
+end
+
+-- ---- full bright (Lighting restore-on-disable, never leaked) ----
+
+local function apply_full_bright()
+  if BRIGHT.applied then return end
+  BRIGHT.backup = {
+    Brightness = Lighting.Brightness,
+    Ambient = Lighting.Ambient,
+    OutdoorAmbient = Lighting.OutdoorAmbient,
+    GlobalShadow = Lighting.GlobalShadow,
+    ClockTime = Lighting.ClockTime,
+  }
+  pcall(function() Lighting.Brightness = 2 end)
+  pcall(function() Lighting.Ambient = Color3.fromRGB(255, 255, 255) end)
+  pcall(function() Lighting.OutdoorAmbient = Color3.fromRGB(255, 255, 255) end)
+  pcall(function() Lighting.GlobalShadow = false end)
+  pcall(function() Lighting.ClockTime = 14 end)
+  BRIGHT.applied = true
+end
+
+local function restore_full_bright()
+  if not BRIGHT.applied or not BRIGHT.backup then return end
+  pcall(function() Lighting.Brightness = BRIGHT.backup.Brightness end)
+  pcall(function() Lighting.Ambient = BRIGHT.backup.Ambient end)
+  pcall(function() Lighting.OutdoorAmbient = BRIGHT.backup.OutdoorAmbient end)
+  pcall(function() Lighting.GlobalShadow = BRIGHT.backup.GlobalShadow end)
+  pcall(function() Lighting.ClockTime = BRIGHT.backup.ClockTime end)
+  BRIGHT.applied = false
+  BRIGHT.backup = nil
+end
+
+local function set_full_bright(on)
+  if on then
+    apply_full_bright()
+  else
+    restore_full_bright()
+  end
 end
 
 local function build_gui()
@@ -1859,9 +1954,9 @@ local function build_gui()
   }, main)
   corner(status_panel, 8)
   stroke(status_panel, Theme.stroke, 1, 0.6)
-  status_left = ui_text(status_panel, "cbae / degrade", 10, Theme.dim, Enum.Font.Gotham,
+  STATUS_UI.left = ui_text(status_panel, "cbae / degrade", 10, Theme.dim, Enum.Font.Gotham,
     UDim2.fromOffset(14, 10), UDim2.new(0.6, 0, 0, 16))
-  status_right = ui_text(status_panel, "fps --  |  targets 0", 10, Theme.dim, Enum.Font.Gotham,
+  STATUS_UI.right = ui_text(status_panel, "fps --  |  targets 0", 10, Theme.dim, Enum.Font.Gotham,
     UDim2.new(0.4, 0, 10, 0), UDim2.new(0.6, -14, 0, 16), Enum.TextXAlignment.Right)
 
   -- toast stack host, top-right under the header
@@ -1915,7 +2010,9 @@ local function build_gui()
   card_open(vis_tab, "Elements", "Visuals")
   row_toggle(vis_tab, "Box", function() return Config.esp.box end, function(v) Config.esp.box = v end)
   row_toggle(vis_tab, "Name", function() return Config.esp.name end, function(v) Config.esp.name = v end)
+  row_toggle(vis_tab, "Equipped", function() return Config.esp.equip end, function(v) Config.esp.equip = v end)
   row_toggle(vis_tab, "Health", function() return Config.esp.health end, function(v) Config.esp.health = v end)
+  row_toggle(vis_tab, "HP number", function() return Config.esp.hp end, function(v) Config.esp.hp = v end)
   row_toggle(vis_tab, "Distance", function() return Config.esp.distance end, function(v) Config.esp.distance = v end)
   row_toggle(vis_tab, "Tracer", function() return Config.esp.tracer end, function(v) Config.esp.tracer = v end)
   row_toggle(vis_tab, "Skeleton", function() return Config.esp.skeleton end, function(v) Config.esp.skeleton = v end)
@@ -2125,51 +2222,13 @@ local function build_gui()
       main.Size = UDim2.fromOffset(706, 446)
       main.BackgroundTransparency = 0.4
       safe_tween(main, TWEEN_SLOW, { Size = full_size, BackgroundTransparency = 0 })
-      reveal_cards(find_tab_obj(active_tab))
+      reveal_cards(find_tab_obj(TAB_STATE.active))
     else
       main.Visible = false
       close_popup()
     end
   end
   return gui
-end
-
--- ---- full bright (Lighting restore-on-disable, never leaked) ----
-
-local function apply_full_bright()
-  if BRIGHT.applied then return end
-  BRIGHT.backup = {
-    Brightness = Lighting.Brightness,
-    Ambient = Lighting.Ambient,
-    OutdoorAmbient = Lighting.OutdoorAmbient,
-    GlobalShadow = Lighting.GlobalShadow,
-    ClockTime = Lighting.ClockTime,
-  }
-  pcall(function() Lighting.Brightness = 2 end)
-  pcall(function() Lighting.Ambient = Color3.fromRGB(255, 255, 255) end)
-  pcall(function() Lighting.OutdoorAmbient = Color3.fromRGB(255, 255, 255) end)
-  pcall(function() Lighting.GlobalShadow = false end)
-  pcall(function() Lighting.ClockTime = 14 end)
-  BRIGHT.applied = true
-end
-
-local function restore_full_bright()
-  if not BRIGHT.applied or not BRIGHT.backup then return end
-  pcall(function() Lighting.Brightness = BRIGHT.backup.Brightness end)
-  pcall(function() Lighting.Ambient = BRIGHT.backup.Ambient end)
-  pcall(function() Lighting.OutdoorAmbient = BRIGHT.backup.OutdoorAmbient end)
-  pcall(function() Lighting.GlobalShadow = BRIGHT.backup.GlobalShadow end)
-  pcall(function() Lighting.ClockTime = BRIGHT.backup.ClockTime end)
-  BRIGHT.applied = false
-  BRIGHT.backup = nil
-end
-
-local function set_full_bright(on)
-  if on then
-    apply_full_bright()
-  else
-    restore_full_bright()
-  end
 end
 
 local function ensure_fov()
@@ -2190,15 +2249,14 @@ end
 local function aimbot_active()
   if unloaded or not Config.aimbot.enabled or FC.active then return false end
   if text_focused() then return false end
-  -- mouse binds are polled: IsMouseButtonPressed works no matter what the game
-  -- does with the click, and it never double-toggles
+  -- keyboard binds keep hold/toggle; mouse binds are tracked by signal
   if not bind_is_mouse(Config.aimbot.key) then
     if Config.aimbot.key_mode == "Toggle" then
       return aim_toggle
     end
     if aim_held then return true end
   end
-  return bind_down(Config.aimbot.key)
+  return bind_live(Config.aimbot.key)
 end
 
 local function aim_part_for(player, char, root)
@@ -2340,7 +2398,7 @@ local R6_PAIRS = {
   { "Torso", "Right Leg" },
 }
 
-local ESP_DRAWINGS = { "box", "health_bg", "health_fill", "name_text", "dist_text", "tracer", "head_dot" }
+local ESP_DRAWINGS = { "box", "health_bg", "health_fill", "name_text", "equip_text", "hp_text", "dist_text", "tracer", "head_dot" }
 
 local function create_esp()
   if not Drawing then return nil end
@@ -2366,6 +2424,18 @@ local function create_esp()
     o.name_text.OutlineColor = Color3.new(0, 0, 0)
     o.name_text.Font = Drawing.Fonts.UI
     o.name_text.Visible = false
+    o.equip_text = Drawing.new("Text")
+    o.equip_text.Center = true
+    o.equip_text.Outline = true
+    o.equip_text.OutlineColor = Color3.new(0, 0, 0)
+    o.equip_text.Font = Drawing.Fonts.UI
+    o.equip_text.Visible = false
+    o.hp_text = Drawing.new("Text")
+    o.hp_text.Center = true
+    o.hp_text.Outline = true
+    o.hp_text.OutlineColor = Color3.new(0, 0, 0)
+    o.hp_text.Font = Drawing.Fonts.UI
+    o.hp_text.Visible = false
     o.dist_text = Drawing.new("Text")
     o.dist_text.Center = true
     o.dist_text.Outline = true
@@ -2506,6 +2576,26 @@ local function update_esp(dt)
                     o.name_text.Size = Config.esp.text_size
                     o.name_text.Color = Config.esp.name_color
                     o.name_text.Transparency = 0
+                  end
+                  -- what they are holding, stacked one line above the name
+                  o.equip_text.Visible = Config.esp.equip and true or false
+                  if Config.esp.equip then
+                    o.equip_text.Text = "[" .. equipped_name(char) .. "]"
+                    o.equip_text.Position = Vector2.new(x + w / 2,
+                      y - Config.esp.text_size * 2 - 8)
+                    o.equip_text.Size = math.max(9, Config.esp.text_size - 2)
+                    o.equip_text.Color = Config.esp.name_color
+                    o.equip_text.Transparency = 0
+                  end
+                  -- numeric health tucked beside the bar
+                  o.hp_text.Visible = Config.esp.hp and true or false
+                  if Config.esp.hp then
+                    o.hp_text.Text = string.format("%d", math.floor(hum.Health + 0.5))
+                    o.hp_text.Position = Vector2.new(x - 20, y + h / 2)
+                    o.hp_text.Size = math.max(9, Config.esp.text_size - 2)
+                    o.hp_text.Color = hum.Health <= (hum.MaxHealth * 0.35)
+                      and Config.esp.health_color or Config.esp.name_color
+                    o.hp_text.Transparency = 0
                   end
                   o.dist_text.Visible = Config.esp.distance and true or false
                   if Config.esp.distance then
@@ -2881,12 +2971,12 @@ update_zoom = function(dt)
     return
   end
 
-  -- edge detect the bind instead of polling it every frame
+  -- edge detect the bind: tracked from input signals, not executor polling
   local key_down = false
   if cam then
     local ok, down = pcall(function()
       if text_focused() then return false end
-      return bind_down(Config.zoom.key)
+      return bind_live(Config.zoom.key)
     end)
     key_down = ok and down and true or false
   end
@@ -2916,18 +3006,35 @@ update_zoom = function(dt)
 
   local smooth = clamp(Config.zoom.smoothness / 100, 0.01, 0.99)
   local alpha = 1 - smooth ^ (dt * 30)
+  -- the game rewrites FieldOfView when a weapon is equipped and while it is
+  -- aimed (ADS). detect that external write and take the value back, otherwise
+  -- zoom silently does nothing the moment you hold a gun.
+  local function override(next_want)
+    local cur = cam.FieldOfView
+    -- we wrote last_set last frame, so anything else means someone else owns FOV
+    if ZM.last_set ~= nil and math.abs(cur - ZM.last_set) > 0.05 then
+      ZM.last_set = next_want
+      cam.FieldOfView = next_want
+      return
+    end
+    ZM.last_set = cur + (next_want - cur) * alpha
+    cam.FieldOfView = ZM.last_set
+  end
   if ZM.active then
-    cam.FieldOfView = cam.FieldOfView + (Config.zoom.fov - cam.FieldOfView) * alpha
+    override(Config.zoom.fov)
   elseif ZM.restoring then
     local base = ZM.base_fov or cam.FieldOfView
-    cam.FieldOfView = cam.FieldOfView + (base - cam.FieldOfView) * alpha
+    override(base)
     local settled = math.abs(cam.FieldOfView - base) < 0.05
     local timed_out = ZM.restore_start > 0 and (os.clock() - ZM.restore_start) > 0.75
     if settled or timed_out then
       cam.FieldOfView = base
       ZM.restoring = false
       ZM.base_fov = nil
+      ZM.last_set = nil
     end
+  else
+    ZM.last_set = nil
   end
 end
 
@@ -3006,8 +3113,8 @@ local function hook_tool(tool)
   connect(tool.Activated, function()
     if unloaded then return end
     local now = os.clock()
-    if now - last_shot >= 0.03 then
-      last_shot = now
+    if now - RATE_NAMES.last_shot >= 0.03 then
+      RATE_NAMES.last_shot = now
       arm_recoil()
     end
   end)
@@ -3175,30 +3282,35 @@ reset_config = function()
 end
 
 local function update_status()
-  if not status_left or not status_right then return end
+  if not STATUS_UI.left or not STATUS_UI.right then return end
   local fps = math.floor(fps_smooth + 0.5)
   local aim_text = "off"
   if Config.aimbot.enabled then
     aim_text = aimbot_active() and "aim" or "armed"
   end
   if STATUS.text and os.clock() < STATUS["until"] then
-    status_left.Text = STATUS.text
+    STATUS_UI.left.Text = STATUS.text
   else
-    status_left.Text = string.format("cbae / degrade  |  esp %s  |  chams %s",
+    STATUS_UI.left.Text = string.format("cbae / degrade  |  esp %s  |  chams %s",
       Config.esp.enabled and "on" or "off",
       Config.chams.enabled and "on" or "off")
   end
-  status_right.Text = string.format("fps %d  |  targets %d  |  %s", fps, RATE.targets, aim_text)
+  STATUS_UI.right.Text = string.format("fps %d  |  targets %d  |  %s", fps, RATE.targets, aim_text)
 end
 
 connect(UserInputService.InputBegan, function(input, gameProcessed)
   if unloaded then return end
+  -- track every bind press first: this must survive gameProcessed
+  if not keybind_capture then
+    track_bind(input, true)
+  end
   if keybind_capture then
     local key = input.KeyCode
     if input.UserInputType == Enum.UserInputType.Keyboard and key == Enum.KeyCode.Escape then
       keybind_capture.refresh()
       keybind_capture = nil
       input_suppress_until = os.clock() + 0.2
+      clear_bind_state()
       return
     end
     if keybind_capture.allow_mouse and input.UserInputType ~= Enum.UserInputType.Keyboard then
@@ -3211,6 +3323,8 @@ connect(UserInputService.InputBegan, function(input, gameProcessed)
         if refresh_all then refresh_all() end
         keybind_capture = nil
         input_suppress_until = os.clock() + 0.2
+        clear_bind_state()
+      clear_bind_state()
         mark_dirty()
         return
       end
@@ -3221,14 +3335,15 @@ connect(UserInputService.InputBegan, function(input, gameProcessed)
       if refresh_all then refresh_all() end
       keybind_capture = nil
       input_suppress_until = os.clock() + 0.2
+      clear_bind_state()
       mark_dirty()
       return
     end
   end
   if input.UserInputType == Enum.UserInputType.MouseButton1 and not gui_open and not text_focused() then
     local now = os.clock()
-    if now - last_shot >= 0.03 then
-      last_shot = now
+    if now - RATE_NAMES.last_shot >= 0.03 then
+      RATE_NAMES.last_shot = now
       arm_recoil()
     end
   end
@@ -3269,6 +3384,7 @@ connect(UserInputService.InputChanged, function(input)
 end)
 
 connect(UserInputService.InputEnded, function(input)
+  track_bind(input, false)
   if not bind_is_mouse(Config.aimbot.key)
     and bind_matches(input, Config.aimbot.key)
     and Config.aimbot.key_mode == "Hold" then
@@ -3277,6 +3393,7 @@ connect(UserInputService.InputEnded, function(input)
 end)
 
 connect(UserInputService.WindowFocusReleased, function()
+  clear_bind_state()
   aim_held = false
   if FC.active then stop_freecam() end
 end)
@@ -3328,7 +3445,7 @@ local function on_render(dt)
 end
 
 local bind_ok = pcall(function()
-  RunService:BindToRenderStep(render_name, Enum.RenderPriority.Camera.Value + 1, on_render)
+  RunService:BindToRenderStep(RATE_NAMES.render_name, Enum.RenderPriority.Camera.Value + 1, on_render)
 end)
 if not bind_ok then
   connect(RunService.RenderStepped, on_render)
@@ -3371,7 +3488,7 @@ local function unload()
   end
   restore_full_bright()
   pcall(function()
-    RunService:UnbindFromRenderStep(render_name)
+    RunService:UnbindFromRenderStep(RATE_NAMES.render_name)
   end)
   disconnect_all()
   close_popup()
@@ -3432,12 +3549,12 @@ local api = {
   set_full_bright = set_full_bright,
   aim_active = aimbot_active,
   version_info = function()
-    return { build = "1.5", ui = "vector", features = {
+    return { build = "1.6", ui = "vector", features = {
       "mouse aim keybind", "freecam", "zoom", "no recoil",
       "full bright", "aimbot", "esp", "chams",
       "live accent theming", "search filter", "toasts",
       "row hover", "card reveal", "tweened open/minimize",
-      "image icons", "auto-sizing layout", "named configs",
+      "image icons", "weapon + hp esp", "auto-sizing layout", "named configs",
     } }
   end,
 }
